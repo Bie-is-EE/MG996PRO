@@ -13,6 +13,4 @@
 
 完整的硬件资料发布在立创开源平台：
 
-- 项目链接：**待补充**
-
-<!-- 后续在此处填入立创开源平台项目链接，并同步更新根 README 的硬件说明 -->
+- [MG996Pro V1.0 硬件工程](https://oshwhub.com/bie_bw/project_atoyfmsj)
