@@ -17,8 +17,6 @@ OBJCOPY := $(CROSS)objcopy
 OBJDUMP := $(CROSS)objdump
 SIZE    := $(CROSS)size
 
-TARGET  := firmware
-
 # CH32V203F8U6 -> D6 (startup 头注释已确认包含 CH32V203F8)
 STARTUP  := startup_ch32v20x_D6.S
 LDSCRIPT := $(SRC)/Ld/Link.ld
@@ -33,9 +31,11 @@ MODE    ?= debug
 ifeq ($(MODE),release)
   MODE_DEF := -DAPP_MODE_DEBUG=0
   BUILD    := build/release
+  TARGET   := firmware_release
 else
   MODE_DEF := -DAPP_MODE_DEBUG=1
   BUILD    := build
+  TARGET   := firmware_debug
 endif
 
 CFLAGS  := $(COMMON) -Os -ffunction-sections -fdata-sections -fsigned-char \

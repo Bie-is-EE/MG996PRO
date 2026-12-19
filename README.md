@@ -102,8 +102,8 @@ make -C firmware size
 
 | 构建 | 命令 | 产物 | USART1 用途 |
 |---|---|---|---|
-| 调试版 | `make -C firmware` | `firmware/build/firmware.{elf,hex,bin}` | 遥测数据流 + `#` 文本命令 |
-| 正式版 | `make -C firmware MODE=release` | `firmware/build/release/firmware.{elf,hex,bin}` | Dynamixel 2.0 从站总线 |
+| 调试版 | `make -C firmware` | `firmware/build/firmware_debug.{elf,hex,bin}` | 遥测数据流 + `#` 文本命令 |
+| 正式版 | `make -C firmware MODE=release` | `firmware/build/release/firmware_release.{elf,hex,bin}` | Dynamixel 2.0 从站总线 |
 
 `firmware/startup_ch32v20x_D6.S` 是工程内副本（已打 HPE 补丁），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必反汇编确认返回指令是 `mret`。
 
@@ -123,9 +123,9 @@ sudo udevadm trigger
 source scripts/env.sh
 export OPENOCD_BIN=$MG_ROOT/tools/openocd-wch/bin/openocd
 
-scripts/debug.sh flash firmware/build/firmware.elf          # 调试版
-scripts/debug.sh flash firmware/build/release/firmware.elf  # 正式版
-scripts/debug.sh gdb   firmware/build/firmware.elf
+scripts/debug.sh flash firmware/build/firmware_debug.elf          # 调试版
+scripts/debug.sh flash firmware/build/release/firmware_release.elf  # 正式版
+scripts/debug.sh gdb   firmware/build/firmware_debug.elf
 ```
 
 接线（CH32V20x）：

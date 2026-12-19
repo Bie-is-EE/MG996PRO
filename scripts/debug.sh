@@ -23,10 +23,10 @@
 # 所以【不需要】再指定 interface/*.cfg —— 该仓库里也没有 wlink.cfg。
 #
 # 用法:
-#   scripts/debug.sh flash  firmware/build/firmware.elf
-#   scripts/debug.sh verify firmware/build/firmware.elf
+#   scripts/debug.sh flash  firmware/build/firmware_debug.elf
+#   scripts/debug.sh verify firmware/build/firmware_debug.elf
 #   scripts/debug.sh reset
-#   scripts/debug.sh gdb    firmware/build/firmware.elf
+#   scripts/debug.sh gdb    firmware/build/firmware_debug.elf
 set -euo pipefail
 
 OPENOCD_BIN="${OPENOCD_BIN:-openocd}"
