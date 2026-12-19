@@ -1,0 +1,275 @@
+# MG996PRO
+
+MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL 总线舵机项目。
+
+- MCU：CH32V203F8U6（RISC-V RV32IMAC，64 KB Flash / 20 KB SRAM，当前固件运行于 144 MHz HSI）
+- 电机驱动：AT8236，20 kHz 中心对齐 PWM
+- 感知：MT6701 磁编码器、INA181 + 25 mΩ 低边电流采样、NTC 温度、母线电压
+- 总线：USART1 半双工 TTL（PA9 + PB11 方向控制），最高 4 Mbps
+- 工具链：xPack riscv-none-elf-gcc 12.2.0-1 + WCH 官方 SDK
+
+> 当前硬件版本：**V1.0**（2026-12-17，见 [`hardware/V1.0/README.md`](hardware/V1.0/README.md)）。
+> 固件提供调试版（遥测/整定）与正式版（Dynamixel 2.0 从站）两种构建。
+> 控制表、协议和硬件测试说明见 [docs/](docs/) 与 [tests/](tests/)。
+
+---
+
+## 介绍视频
+
+[【28块钱！手搓穷鬼总线电机——MG996Pro】](https://www.bilibili.com/video/BV16MC6z3E95/)
+
+## 主要特性
+
+- **四类控制模式**（`#MD=0..3`）：直接占空比、电流闭环、速度闭环、位置闭环
+- **三环串级控制**：10 kHz 电流环 → 速度环 → 位置环，带位置积分死区、死区保持、增益归一化和力矩关闭/故障时高阻滑行
+- **完整的测量链**：ADC 连续采样 + DMA 窗口平均、NTC 温度、母线电压、14 位磁编码器和二阶 PLL 测速
+- **Dynamixel Protocol 2.0 从站**（正式版）：按 XL330-M288 控制表实现常用寄存器（含 Profile 轨迹、Homing、限位、Sync/Bulk、Factory Reset 等），Model Number = 1200
+- **MG996Pro调试**（`host_ui/`）：Python 标准库 HTTP 服务 + pyserial + 内嵌浏览器页面；支持 Linux / Windows，可打包成 Windows exe；支持实时曲线、参数整定、阶跃测试、带宽扫频、突发采集示波器、总线压测
+- **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
+- **保护**：默认电流限幅 2200 mA、温度保护 70 °C、过流/过温保护；力矩关闭时高阻滑行
+- **开发脚本**：工具链/SDK/OpenOCD 安装、烧写、串口抓包、总线回环、控制表测试
+
+---
+
+## 仓库结构
+
+| 路径 | 内容 |
+|---|---|
+| [`firmware/`](firmware/) | 固件工程、`Makefile`、应用层与控制层源码 |
+| [`hardware/V1.0/`](hardware/V1.0/) | 当前版本硬件说明、原理图 PDF 与立创开源平台链接 |
+| [`host_ui/`](host_ui/) | MG996Pro调试及使用说明 |
+| [`scripts/`](scripts/) | 环境安装、烧写、调试、总线工具脚本 |
+| [`tools/`](tools/) | WCH-LinkE / CH343 的 udev 权限规则 |
+| [`docs/`](docs/) | 设计说明、MG996Pro 控制表、调试协议与中断优化记录 |
+| [`tests/`](tests/) | 控制表测试计划与自动测试脚本 |
+
+以下依赖**不随仓库提交**，由脚本下载或生成：
+
+- `sdk/ch32v20x/`：WCH 官方 SDK/EVT（`scripts/install-sdk.sh`）
+- `tools/xpack-riscv-none-elf-gcc-12.2.0-1/`：工具链（`scripts/install-toolchain.sh`）
+- `tools/wch-openocd/`、`tools/openocd-wch/`：OpenOCD 源码与产物（`scripts/build-openocd.sh`）
+- `firmware/build/`：编译产物
+
+---
+
+## 快速开始
+
+### 1. 获取代码与依赖
+
+在 Ubuntu 24.04 上开发与测试。建议先安装基础构建依赖：
+
+```bash
+sudo apt install -y build-essential git make curl tar python3 \
+    autoconf automake libtool libtool-bin pkg-config texinfo libusb-1.0-0-dev
+```
+
+克隆仓库后：
+
+```bash
+git clone https://github.com/Bie-is-EE/MG996PRO.git MG996PRO
+cd MG996PRO
+
+# 如需代理，下载脚本支持 PROXY 环境变量
+# export PROXY=http://127.0.0.1:7890
+
+scripts/install-toolchain.sh   # xPack riscv-none-elf-gcc 12.2.0-1
+scripts/install-sdk.sh         # WCH ch32v20x SDK
+scripts/build-openocd.sh       # 可选：Linux 下烧写/调试所需的 OpenOCD
+source scripts/env.sh
+```
+
+### 2. 编译
+
+```bash
+source scripts/env.sh
+
+# 换工具链后建议重新验证中断返回指令
+scripts/check-interrupt-attr.sh
+
+# 调试版（默认，带遥测和 MG996Pro调试支持）
+make -C firmware
+
+# 正式版（Dynamixel 2.0 从站）
+make -C firmware MODE=release
+
+# 查看体积
+make -C firmware size
+```
+
+> `scripts/check-interrupt-attr.sh` 在 xPack GCC 下会以退出码 1 结束，并提示
+> `WCH-Interrupt-fast` 不受支持；这是预期的探测结果。本项目已采用“关闭 HPE +
+> 标准 `interrupt()`”的降级方案，换工具链后才需要重新确认。
+
+| 构建 | 命令 | 产物 | USART1 用途 |
+|---|---|---|---|
+| 调试版 | `make -C firmware` | `firmware/build/firmware.{elf,hex,bin}` | 遥测数据流 + `#` 文本命令 |
+| 正式版 | `make -C firmware MODE=release` | `firmware/build/release/firmware.{elf,hex,bin}` | Dynamixel 2.0 从站总线 |
+
+`firmware/startup_ch32v20x_D6.S` 是工程内副本（已打 HPE 补丁），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必反汇编确认返回指令是 `mret`。
+
+### 3. 烧写与调试
+
+USB 权限规则：
+
+```bash
+sudo cp tools/*.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+重新插拔调试器后，使用 WCH-LinkE/兼容适配器 + OpenOCD：
+
+```bash
+source scripts/env.sh
+export OPENOCD_BIN=$MG_ROOT/tools/openocd-wch/bin/openocd
+
+scripts/debug.sh flash firmware/build/firmware.elf          # 调试版
+scripts/debug.sh flash firmware/build/release/firmware.elf  # 正式版
+scripts/debug.sh gdb   firmware/build/firmware.elf
+```
+
+接线（CH32V20x）：
+
+| 调试器 | 目标板 |
+|---|---|
+| 3V3 | VDD（3.3 V） |
+| GND | GND |
+| SWDIO | PA13 |
+| SWCLK | PA14 |
+| 5V | 悬空，**不要接 VDD** |
+
+### 4. 启动 MG996Pro调试
+
+MG996Pro调试**只支持调试版固件**，支持 Linux / Windows，串口层使用 `pyserial`：
+
+```bash
+# Linux：安装依赖后启动
+python3 -m pip install -r host_ui/requirements.txt
+bash host_ui/start.sh 8081
+# 浏览器打开 http://127.0.0.1:8081
+
+# Windows：运行打包的 MG996Pro调试.exe，或在 Windows 上构建
+# host_ui\build_exe.bat -> host_ui\dist\MG996Pro调试.exe
+```
+
+页面顶部选择遥测口与命令口，点击连接即可查看电流/角度/占空比/温度曲线、调节参数、做阶跃测试和扫频。串口权限不足时，可安装 `tools/*.rules`，或把用户加入 `dialout` 组。
+
+遥测口是 CH343 USB 串口（默认 4 Mbps），命令口是 WCH-Link 虚拟串口（115200）。详见 [host_ui/README.md](host_ui/README.md) 和 [docs/host_ui.md](docs/host_ui.md)。
+
+### 5. Dynamixel 总线模式
+
+正式版固件把 USART1 作为 Dynamixel Protocol 2.0 从站总线（4 Mbps、半双工）。当前实现采用 XL330-M288 控制表的地址布局，Model Number 为 1200；与 XL330 的差异和未实现项见：
+
+- [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md)
+- [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md)
+
+只读 Ping / 总线扫描可使用 Dynamixel Wizard 2.0；完整控制表回归测试见
+[tests/ct_test.py](tests/ct_test.py)（需要烧录 release 固件，并通过环境变量
+`MG996PRO_PORT` 指定实际串口，默认 `/dev/ttyUSB0`）。
+
+---
+
+## 硬件
+
+当前版本 V1.0（2026-12-17）：
+
+- [主板原理图 SCH_Schematic1_2026-12-17.pdf](hardware/V1.0/SCH_Schematic1_2026-12-17.pdf)
+- [驱动子板原理图 SCH_Schematic2_2026-12-17.pdf](hardware/V1.0/SCH_Schematic2_2026-12-17.pdf)
+
+硬件说明与立创开源平台资料链接见 [hardware/V1.0/README.md](hardware/V1.0/README.md)。
+
+主要器件：
+
+| 功能 | 器件 |
+|---|---|
+| 主控 | CH32V203F8U6 |
+| 位置反馈 | MT6701 |
+| 电机驱动 | AT8236 |
+| 电流采样 | INA181 + 25 mΩ 低边分流 |
+| 总线收发 | SN74LVC1T45 |
+| 电源 | SL7550-3 |
+
+主要引脚（以当前固件为准）：
+
+| 功能 | 引脚 |
+|---|---|
+| 心跳 LED | PA8 |
+| 电流采样 | PA0 / ADC0 |
+| 母线电压 | PA1 / ADC1 |
+| NTC 温度 | PA7 / ADC7 |
+| MT6701 | SPI1：PA4 CS、PA5 SCK、PA6 MISO |
+| 电机 PWM | PB0 / PB1（TIM3_CH3/CH4） |
+| TTL 总线 | PA9（USART1）+ PB11（方向） |
+| 调试串口 | USART2（115200，经 WCH-Link CDC） |
+| SWD | PA13 / PA14 |
+
+V1.0 之前的原理图不在当前公开仓库中。
+
+---
+
+## 测试与诊断
+
+- [tests/ct_test_plan.md](tests/ct_test_plan.md)：控制表逐项测试计划（保护动作类本轮跳过）
+- [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
+- [scripts/bus-echo-test.py](scripts/bus-echo-test.py)：TTL 总线回环测试
+- [scripts/sniff-bus.py](scripts/sniff-bus.py)：双串口同时在总线上抓包
+- [scripts/read-serial.py](scripts/read-serial.py)：读取 WCH-Link 虚拟串口日志
+
+调试版和正式版的 USART1 用途不同，烧写前请确认当前固件版本。
+
+---
+
+## 已知限制
+
+- 仓库内目前只有 V1.0 原理图 PDF；更多硬件资料（工程文件、BOM、Gerber 等，具体以平台页面为准）见立创开源平台，链接见 [hardware/V1.0/README.md](hardware/V1.0/README.md)
+- 只有一个输出轴编码器，背隙位于控制环内，性能存在硬上限
+- 默认不启用轨迹插值（Profile Velocity=0）：目标直接生效，运动中大幅修改目标位置可能过冲；需要平滑运动时设置 Profile Velocity/Acceleration
+- 外力将电机拧出保持死区时，可能产生短暂振荡
+- 调试版功能较多，已接近 64 KB Flash 上限
+- 调试版串口遥测看不到 20 kHz PWM 纹波；需要波形细节时使用突发采集
+- Dynamixel 从站实现了 XL330-M288 控制表的寄存器地址，但部分功能语义简化或未实现（如 Drive Mode bit2、Control Table Backup、Fast Sync/Bulk Read、电气冲击检测等），不等同于官方完整固件；详见 [MG996Pro 控制表](docs/MG996Pro_control_table.md) 的“未实现 / 简化功能”
+- MG996Pro调试支持 Linux / Windows（Windows 可打包成 exe），但只支持调试版固件；正式版固件不提供其所需的遥测
+- 自动化测试依赖实机和人工接线，没有完整的硬件在环 CI
+
+---
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/host_ui.md](docs/host_ui.md) | MG996Pro调试串口时序、遥测帧格式与 HTTP 接口 |
+| [host_ui/README.md](host_ui/README.md) | MG996Pro调试功能与使用说明 |
+| [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md) | MG996Pro 控制表、与 XL330-M288 的差异及未实现功能 |
+| [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md) | Dynamixel 2.0 从站实现状态与分步计划 |
+| [docs/ISR_OPTIMIZATION.md](docs/ISR_OPTIMIZATION.md) | 中断负载优化记录 |
+| [docs/DRIVE_MODE_DEBUG.md](docs/DRIVE_MODE_DEBUG.md) | Drive Mode 抖动问题排查与修复记录 |
+
+---
+
+## 安全声明
+
+本项目会驱动电机，涉及机械运动和大电流，使用不当可能造成设备损坏、人身伤害或火灾风险。
+
+- 接线、上电和调试前请确认供电电压、极性、电流限幅和散热条件
+- 移动部件运行时请保持距离，避免夹伤
+- 建议使用带限流或熔断保护的电源，并先验证保护功能
+- 结构和散热设计需要自行评估，项目和贡献者不对使用后果承担责任
+
+硬件与固件均按现状提供，不含任何担保。
+
+---
+
+## 许可证
+
+本项目采用 **MIT License**，版权署名为 **Bie-is-EE**，详见 [LICENSE](LICENSE)。
+
+## 第三方声明
+
+仓库中的 WCH CH32V20x SDK 文件、ROBOTIS XL330-M288 参考资料等第三方内容
+不在 MIT 许可证覆盖范围内，保留各自的原始版权和条款，详见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+WCH SDK、xPack GCC、OpenOCD、pyserial、PyInstaller 等第三方软件不随本仓库分发，
+由脚本安装或使用时需遵守各自的许可证。
+
+项目名称仅用于标识本工程，不代表任何舵机厂商的官方产品或关联产品。

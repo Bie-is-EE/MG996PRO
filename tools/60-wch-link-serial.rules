@@ -1,0 +1,20 @@
+# WCH-Link 虚拟串口(CDC)
+#
+# 烧录器的 USB 转串口与调试口是【同一个 USB 设备】的不同接口
+#   ID_USB_INTERFACES=:ff8055:020201:0a0000:
+#     └ ff8055 = 厂商自定义(调试)   └ 020201 = CDC 串口
+# 所以系统里只有一个 USB 设备 1a86:8010,但会额外生成 /dev/ttyACM*。
+#
+# 本规则做两件事:
+#   1. 把串口节点权限放开到 0666(省得每次 newgrp dialout)
+#   2. 建一个固定名字的软链接 /dev/wchlink-serial,重插也不会变
+#
+# 安装:
+#   sudo cp tools/60-wch-link-serial.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# 之后直接用 /dev/wchlink-serial 即可:
+#   picocom -b 115200 /dev/wchlink-serial
+
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="8010", MODE="0666", SYMLINK+="wchlink-serial"

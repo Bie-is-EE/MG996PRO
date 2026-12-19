@@ -1,0 +1,2285 @@
+#include "dxl.h"
+#include "motor.h"
+#include "ctrl.h"
+#include "prof.h"
+#include <stdio.h>
+#include <string.h>
+
+/* DXL_DEBUG=1: 通过 USART2(115200) 打印收发帧, 便于正式版调试 */
+#ifndef DXL_DEBUG
+#define DXL_DEBUG 0
+
+/* 1 = 跳过 CRC 校验(诊断用, 分析 Wizard 的 CRC 算法) */
+#define DXL_SKIP_CRC 0
+
+/* 1 = 原样回显(诊断), 0 = 正常状态包 */
+#define DXL_ECHO_TEST 0
+#endif
+
+/* ===================================================================
+ * Dynamixel 2.0 从站 —— 第 1 步: 协议框架 + PING + READ(只读寄存器)
+ * =================================================================== */
+
+/* ---- 身份信息(只读) ---- */
+#define DXL_MODEL_NUMBER   1200u    /* 与 XL330-M288 相同, Wizard 会自动套用其控制表 */
+#define DXL_MODEL_INFO     996u     /* 项目标识 */
+#define DXL_FW_VERSION     1u
+#define DXL_PROTOCOL_TYPE  2u       /* 仅 Protocol 2.0 */
+
+/* ---- 运行参数(第 2 步之后可以写) ---- */
+static volatile uint8_t s_id     = 1u;
+static volatile uint8_t s_baud   = 6u;      /* 6 = 4 Mbps */
+
+/* ---- 统计 ---- */
+static volatile uint32_t s_frames = 0, s_badcrc = 0, s_unknown = 0;
+static volatile uint32_t s_tx_queued = 0, s_tx_sent = 0;
+
+/* 诊断: 记录收到的帧(ID/指令/LEN), 供分析 Wizard 扫描内容 */
+#define DXL_LOG_N 64
+uint8_t  g_log_id[DXL_LOG_N];
+uint8_t  g_log_inst[DXL_LOG_N];
+uint8_t  g_log_len[DXL_LOG_N];
+uint8_t  g_log_n = 0;
+
+uint8_t  g_log_done = 0;
+uint32_t g_log_extra = 0;   /* 超过 64 帧后的额外帧数 */
+
+/* 诊断: 原始字节日志(记录前 256 个字节, 不管能不能组成帧) */
+#define DXL_RAW_N 256
+uint8_t  g_raw_buf[DXL_RAW_N];
+uint16_t g_raw_n = 0;
+uint16_t g_raw_pos = 0;
+uint32_t g_raw_total = 0;
+
+/* 诊断: 最后一次 READ 请求的地址/长度 */
+volatile uint16_t g_rd_addr = 0, g_rd_len = 0;
+volatile uint32_t g_rd_cnt = 0;
+static volatile uint8_t  s_active = 0u;   /* 1 = 从站已初始化, 占用 DMA 环 */
+static volatile uint32_t s_rxbytes = 0;   /* 从总线收到的原始字节数 */
+
+/* ---- 接收状态机 ---- */
+#define DXL_RXBUF_MAX 64
+static uint8_t  s_rx[DXL_RXBUF_MAX];
+static uint8_t  s_rxlen = 0;
+static uint8_t  s_hdr   = 0;        /* 已匹配的帧头字节数 */
+
+/* ---- 状态包缓冲 ---- */
+/* 接收队列: 单缓冲会被下一帧覆盖。
+ * 主站(尤其 Wizard)常连着发「写 xxx」+「读回」, 而 ISR 收完第二帧时
+ * 主循环还没处理第一帧, 第一帧就丢了 —— 表现为写没执行(比如 Torque
+ * 勾上又掉), 然后重试才成功。改成 4 深队列。 */
+#define DXL_RXQ_N       16
+static uint8_t  s_rxq[DXL_RXQ_N][DXL_RXBUF_MAX + 4u];
+static uint16_t s_rxq_len[DXL_RXQ_N];
+static volatile uint8_t s_rxq_head = 0u;
+static volatile uint8_t s_rxq_cnt  = 0u;
+/* ---------------- 应答队列 ----------------
+ * 深度 2: Wizard 连续读/写多个寄存器时, 后一个请求不会覆盖前一个未发的应答。
+ * 队满时丢最老的(宁可回最新的, 让主机重发旧的)。
+ */
+/* 应答队列深度 = 1。
+ * 依据: Dynamixel SDK 的 txRxPacket() 是严格"一发一收" —— 发送后
+ * 用 while 循环等匹配 ID 的应答, 拿到才返回; 主机的 port.is_using
+ * 标志也保证同一端口不会并发收发。返回前主机不会发下一条指令。
+ * 因此队列里永远最多只有 1 条待发应答, 16 槽纯属浪费(4160 字节 RAM),
+ * 而且多槽会引入"某条应答被延迟/覆盖"的不确定性。
+ * 只有 Return Delay Time 需要一个暂存位置来实现非阻塞延迟。 */
+/* 应答队列深度。
+ * 深度 1 时: 只要下一个请求在上一个应答的 Return Delay(默认 500us) 之前到达,
+ * 队列已满就会丢掉旧应答 -> 主站报 COMM_RX_TIMEOUT(-3001)。
+ * 实测: 连续发 5 个 READ、间隔 0.3ms -> 只回 1 个; 间隔 1ms -> 全部回。
+ * 上位机(Wizard)连续拖动角度指针时会高频交替"写目标/读位置",
+ * 间隔在亚毫秒级, 深度 1 必然大面积丢包。
+ * 4 个槽位足以覆盖"一个应答还在 RDT 等待期、又来了 3 个请求"的情况,
+ * 同时比最早的 16 槽省 3/4 的 RAM。 */
+/* 【应答队列】
+ * 正式协议(Dynamixel 2.0)本身【不需要队列】: 主站是"发一个请求、等一个应答"
+ * 的单发单收模型, 排队的应答反而可能与总线上其他设备/主站的下一条命令
+ * 相互撞车(半双工单线)。
+ * 深度 1 就够正常通信用了 —— 它仅用于让"应答还在 Return Delay 等待期时
+ * 又收到一个请求"的极端情况不至于把应答覆盖掉。
+ * 实测: 队列深度 1 与 8 在 SDK 式一发一收下都是 200/200 成功, 无差别;
+ * 只有在主站流水线式连发(间隔 < 1ms)时深度才会体现作用。
+ * 这里保持 1: 简单、符合协议语义。加深仅作为调试/抓包时的临时手段。 */
+#define DXL_TXQ_N        1
+#define DXL_TXQ_SLOT     288
+static uint8_t  s_txq[DXL_TXQ_N][DXL_TXQ_SLOT];
+static uint16_t s_txq_len[DXL_TXQ_N];
+static volatile uint8_t s_txq_head = 0u;   /* 最老待发槽 */
+static volatile uint8_t s_txq_cnt  = 0u;
+
+/* µs 级时基: 用 TIM4 (prof_init 里配成 1MHz 自由计数)。
+ * 注意: 不能用 rdcycle —— CH32V203 (青稞 V4, RV32IMAC) 没有实现这个可选
+ * CSR, 执行到会陷入异常导致板子跑飞/复位。之前用它做非阻塞延时时,
+ * 一收到 PING 就崩, Dynamixel Wizard 因此完全扫不到设备。
+ * TIM4 是 16 位, 65.536ms 回绕, 无符号减法可正确处理。 */
+static uint16_t s_txq_ts[DXL_TXQ_N];       /* 入队时刻(TIM4->CNT, us) */
+
+static inline uint16_t dxl_now_us(void)
+{
+    return (uint16_t)(TIM4->CNT);
+}
+
+/* Return Delay Time = 250 x 2us = 500us */
+#define DXL_RDT_US       500u
+
+/* ==================== 掉电保存的配置区 ====================
+ * 用片内 Flash 最后一个 4KB 扇区(0x0000F000)模拟 EEPROM。
+ * CH32V20x 擦除粒度 4KB/扇区, 固件当前约 31KB, 不会碰到这里。
+ * 保存: ID / Baud Rate / Return Delay / Operating Mode / Drive Mode。
+ * 这些都属于 EEPROM 区, 写入要求 Torque Enable=0(ROM Lock),
+ * 所以落盘时电机一定没通电, 擦写期间(约几十 ms)控制环暂停是安全的。 */
+/* 【重要】CH32V20x 的 Flash 有两套映射:
+ *   0x00000000 起 = 代码执行用的别名
+ *   0x08000000 起 = 擦写操作必须使用的地址(SDK 的 FLASH 示例全用这个)
+ * 用 0x0000xxxx 去擦写时 FLASH_ErasePage/FLASH_ProgramWord 会返回
+ * FLASH_COMPLETE 但数据不落地 —— 实测落盘状态恒为 4(回读不符)。
+ * 读取回读可以用 0x00000000 别名, 但擦写必须用 0x08000000。 */
+#define DXL_CFG_ADDR   0x0800F000u
+#define DXL_CFG_MAGIC  0x584C4431u          /* "1DLX" */
+
+#define DXL_EEPROM_LEN   64u                 /* EEPROM 区 = 地址 0~63 */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t crc;
+    uint8_t  ct[DXL_EEPROM_LEN];             /* 整个 EEPROM 区的原始字节 */
+} dxl_cfg_t;                                 /* 72 字节 = 18 个 32 位字 */
+
+static dxl_cfg_t        s_cfg;
+static volatile uint8_t s_reboot_req = 0u;   /* 1 = REBOOT(0x08) 待执行 */
+static volatile uint8_t s_factory_reset_req = 0u; /* 1 = 等配置落盘后自动重启 */
+static volatile uint8_t s_cfg_dirty = 0u;
+/* 落盘重试计数。失败时保留 dirty 让下次重试, 但必须有上限 ——
+ * 否则一次写入失败就会让主循环每圈都擦一次 Flash(40ms),
+ * 设备完全卡死, 而且几秒钟就把 Flash 擦爆。 */
+static volatile uint8_t s_cfg_retry = 0u;
+/* 落盘去抖: 最后一次 EEPROM 改动时刻(ms)。
+ * 实测每次落盘(擦除+写入+回读校验)要 ~103ms, 而 SDK 的包超时只有 ~34ms,
+ * 若收到写就立刻擦, 主机的下一条 EEPROM 写必然超时(Wizard 保存多参数时会连环报错)。
+ * 所以等配置稳定 200ms 再落盘: 主机连写 N 个参数全程只有 RDT 延迟,
+ * 停手后一次性写一次 Flash —— 既避免超时, 又减少擦写次数。 */
+#define DXL_CFG_SETTLE_MS   200u
+static volatile uint16_t s_cfg_dirty_ms = 0u;
+static volatile uint8_t s_drive_mode = 0u;   /* Drive Mode(10) 原值, 供 bit3 判断 */
+
+/* ---- REG_WRITE(0x04) / ACTION(0x05) ----
+ * REG_WRITE 先把指令"登记"起来, ACTION 再触发执行。
+ * 用途: 主机把多个舵机的目标都登记好, 最后用一条【广播 ACTION】让它们同时启动。 */
+static uint8_t  s_reg_valid = 0u;
+static uint16_t s_reg_addr  = 0u;
+static uint16_t s_reg_len   = 0u;
+static uint8_t  s_reg_data[16];
+
+/* ---- Startup Configuration(60) ----
+ * 0 = 上电不使能(默认)
+ * 1 = 上电自动使能, Goal = 当前位置
+ * 2/3 = 上电自动使能(简化按 1 处理) */
+static volatile uint8_t s_startup_cfg = 0u;
+static volatile uint8_t s_secondary_id = 255u;
+/* 当前请求是否发给 Secondary ID: 不回状态包, 且不能写 EEPROM */
+static volatile uint8_t s_req_secondary = 0u;
+static volatile uint8_t s_suppress_status = 0u;
+/* ---- P3: Bus Watchdog(98) ----
+ * 0 = 关闭; 1~127 = 超时时间 n x 20ms。
+ * 超过设定时间没收到有效指令 -> 掉扭矩(并可在 Hardware Error 里体现)。 */
+/* 看门狗时基: TIM2 是 20kHz 的 32 位计数器(50us/tick), /20 得到毫秒。
+ * 不能用 prof_now() —— 那是 16 位 TIM4, 65ms 就回绕, 撑不住秒级超时。 */
+extern volatile uint32_t g_tim2_ticks;
+/* 毫秒时基用 ISR 维护的 16 位计数(见 ch32v20x_it.c):
+ * 回绕完全规整, (now - last) 的差值在回绕时依旧正确。 */
+extern volatile uint16_t g_ms_ticks;
+#define DXL_WD_NOW_MS()   (g_ms_ticks)
+static volatile uint8_t  s_wd_val     = 0u;
+static volatile uint16_t s_wd_last_ms = 0u;
+volatile uint8_t         g_wd_tripped = 0u;
+#define DXL_CFG_RETRY_MAX  3u
+/* Flash 落盘结果(供诊断读取, 寄存器 148):
+ * 0=还没写过  1=成功  2=擦除失败  3=写入失败  4=回读不符 */
+
+static void dxl_cfg_load(void);             /* 实现在文件末尾 */
+static void dxl_reset_goal_limits(void);   /* 实现在文件末尾 */
+static void dxl_reapply_opmode(void);      /* 实现在文件末尾 */
+static void dxl_indirect_defaults(void);   /* 实现在下面 */
+extern int32_t enc_rebase_multiturn(void);    /* 在 ch32v20x_it.c */
+
+/* 位置类模式(3/4/5)统一使用【连续】位置反馈, 避免回绕歧义;
+ * Present Position(132) 的显示仍由 dxl_position_now() 按模式处理
+ * (模式3 回绕成 0~4095, 模式4/5 线性)。 */
+static uint8_t dxl_is_position_mode(uint8_t op)
+{
+    return (uint8_t)((op == 3u || op == 4u || op == 5u) ? 1u : 0u);
+}
+
+/* 重基准连续位置, 并把位置环目标也偏移同样的角度 ——
+ * 否则"先设目标再使能"时目标会被重基准带到很远的地方。 */
+static void dxl_rebase_keep_ref(void)
+{
+    int32_t d = enc_rebase_multiturn();
+    if(d != 0) { ctrl_pos_shift_ref((float)d * 360.0f / 4096.0f); }
+}
+static void dxl_safe_startup_goals(void);  /* 实现在文件末尾 */
+
+void dxl_init(void)
+{
+    /* 先应用 Flash 里保存的配置(ID/波特率/OpMode 等) */
+    dxl_cfg_load();
+    s_rxlen  = 0;
+    s_hdr    = 0;
+    s_frames = 0;
+    s_badcrc = 0;
+    s_unknown = 0;
+    s_active = 1u;
+    dxl_indirect_defaults();          /* RAM 初值: 官方 Indirect Address 1..28 = 224..251 */
+
+    /* 从站模式: 平时一直处于接收态, 并启动环形 RX DMA。
+     * bus_init() 默认是主站的"发送态", 不改的话永远收不到数据。 */
+    bus_set_slave_mode();
+
+    /* 关键: ctrl_init() 把内部模式初始化成 CTRL_MODE_DUTY(开环),
+     * 但本从站的 Operating Mode 寄存器默认是 3(Position Control)。
+     * 两者不一致时, 位置环根本不跑 —— 表现就是"烧录后舵机怎么设
+     * Goal Position 都不动, 但 Torque/OpMode 读回都正常"。
+     * 这里把内部模式对齐到 DXL 的默认值。 */
+    ctrl_set_mode(CTRL_MODE_POSITION);
+    ctrl_pos_set_multiturn(0u);          /* 默认单圈, 与 Op Mode=3 一致 */
+
+    /* 【关键】上面只是"默认值"。dxl_cfg_load() 已经按 EEPROM 里的
+     * Operating Mode(11) 设过控制层模式了, 但紧接着被上面的
+     * ctrl_set_mode(CTRL_MODE_POSITION) 覆盖掉了 ——
+     * 表现就是: 保存成 PWM/速度/电流模式后重启, 控制表能读回正确的
+     * Op Mode(比如 16), 但舵机行为仍是位置模式。
+     * 所以这里必须按控制表里的值【再应用一次】。 */
+    dxl_reapply_opmode();
+
+    /* 注意顺序: dxl_reset_goal_limits() 内部依赖 s_op_mode(决定用
+     * Goal Current 还是 Current Limit 作限幅), 必须在恢复模式之后调用。 */
+    dxl_reset_goal_limits();             /* Goal Current/PWM 初始化为 Limit 值 */
+
+    /* 手册: 上电/重启时 Present Position 重置为一圈内的绝对值
+     * -> 内部连续位置重基准到当前 th14(此时还没有目标, 无需偏移)。 */
+    (void)enc_rebase_multiturn();
+
+    /* Startup Configuration(60): 0 = 不使能(默认), 1/2/3 = 上电自动使能,
+     * 且 Goal Position 对齐当前位置(避免上电瞬间猛冲)。 */
+    if(s_startup_cfg != 0u)
+    {
+        /* 【安全】非位置类模式(PWM/速度/电流)不能直接使能:
+         * dxl_reset_goal_limits() 刚把 Goal PWM 设成 PWM Limit(885=100%)、
+         * Goal Current 设成 Current Limit(2200mA), 一使能就会满输出猛冲。
+         * 位置类模式(3/4/5)则安全 —— 目标已对齐当前位置。 */
+        dxl_safe_startup_goals();   /* 内部只对非位置模式生效 */
+        ctrl_pos_set_ref(ctrl_pos_fb());
+        ctrl_set_enable(1u);
+    }
+
+    /* 相当于 Dynamixel 上电时 Goal Position 的初值 = Present Position:
+     * 只在这里对齐一次, 这样不使能时怎么折腾都不会撞, 而主机先写目标
+     * 再使能时目标不会被冲掉。 */
+    ctrl_pos_set_ref(ctrl_pos_fb());
+
+    /* 打开 IDLE 中断 —— 这一步和总线回环测试完全一致, 是收全的关键:
+     *   1) 帧尾总线空闲时立刻进 ISR, 把 DMA 环里的一整帧排空
+     *   2) ISR 里读 STATR/DATAR 会顺带清掉 ORE(溢出)标志;
+     *      不读的话 ORE 一旦置位就再也不会清, RX 直接停住
+     *      —— 现象就是"只收到前几个字节, 之后全丢" */
+    {
+        NVIC_InitTypeDef nv = {0};
+        USART_ITConfig(USART1, USART_IT_IDLE, ENABLE);
+        nv.NVIC_IRQChannel                   = USART1_IRQn;
+        nv.NVIC_IRQChannelPreemptionPriority = 1;   /* 低于电流环(0) */
+        nv.NVIC_IRQChannelSubPriority        = 0;
+        nv.NVIC_IRQChannelCmd                = ENABLE;
+        NVIC_Init(&nv);
+    }
+}
+
+uint8_t  dxl_get_id(void)          { return s_id; }
+uint8_t  dxl_active(void)          { return s_active; }
+uint32_t dxl_frame_count(void)     { return s_frames; }
+uint32_t dxl_bad_crc(void)         { return s_badcrc; }
+uint32_t dxl_unknown_inst(void)    { return s_unknown; }
+uint32_t dxl_rx_bytes(void)        { return s_rxbytes; }
+uint32_t dxl_tx_queued(void)        { return s_tx_queued; }
+uint32_t dxl_tx_sent(void)          { return s_tx_sent; }
+
+/* ---------------- CRC16 (Dynamixel 2.0 官方算法) ----------------
+ * 与 ROBOTIS DynamixelSDK 的 protocol2_packet_handler::updateCRC 完全一致:
+ *   多项式 0x8005, MSB-first, 初值 0x0000
+ *   crc_table[256] = {0x0000, 0x8005, 0x800F, 0x000A, ...}
+ * 覆盖范围: 从帧头第一个 0xFF 起到 CRC 之前的最后一个字节(包含 FF FF FD 00)。
+ * 注意: 早期实现用了反射版(0xA001)且从 ID 开始算, 那是错的 ——
+ *       和自写测试脚本"自洽"所以本地测试全过, 但 Dynamixel Wizard 一个都不认。
+ */
+static uint16_t dxl_crc16_seed(uint16_t seed, const uint8_t *p, uint16_t n)
+{
+    uint16_t crc = seed;
+    uint16_t i, b;
+    for(i = 0; i < n; i++)
+    {
+        crc ^= (uint16_t)((uint16_t)p[i] << 8);
+        for(b = 0; b < 8u; b++)
+        {
+            if(crc & 0x8000u) { crc = (uint16_t)((crc << 1) ^ 0x8005u); }
+            else              { crc = (uint16_t)(crc << 1); }
+        }
+    }
+    return crc;
+}
+
+static uint16_t dxl_crc16(const uint8_t *p, uint16_t n)
+{
+    return dxl_crc16_seed(0u, p, n);
+}
+
+/* Dynamixel 2.0 帧头, 用于 CRC 计算的起始种子 */
+static const uint8_t dxl_hdr[4] = { 0xFFu, 0xFFu, 0xFDu, 0x00u };
+
+/* ---------------- 控制表读取(第 1 步只有只读项) ---------------- */
+/* ---------------- 控制表属性 & 写覆盖层 ----------------
+ * ct_attr[addr]: bit0 = 该地址已定义(可读), bit1 = 可写。
+ * 依据 ROBOTIS e-Manual 的 XL330-M288 控制表(地址/大小/访问权限)生成。
+ * 写过的字节存进 s_ct_ovr[] 并用 s_ct_set[] 位图标记, 读时优先返回覆盖值;
+ * 没写过的仍走下面那个 switch 的默认值 —— 这样不必把 198 个地址全搬进 RAM。
+ */
+static const uint8_t ct_attr[256] = {
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x03,
+    0x03, 0x03, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x03, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+};
+
+static uint8_t s_ct_ovr[256];        /* 写覆盖值 */
+static uint8_t s_ct_set[32];         /* 覆盖标记位图 */
+
+/* Return Delay Time 寄存器(9) 的缓存: 值 x 2us。
+ * 放在这里是为了让 dxl_tx_poll 每次不用走那个大 switch。 */
+static uint16_t s_rdt_us = 500u;
+
+/* DXL Operating Mode(11) 的当前值。3=Position(单圈) 4=Extended Position(多圈)
+ * 5=Current-based Position 0=Current 1=Velocity 16=PWM
+ * 位置读回和给定换算都要用区分单圈/多圈。 */
+static uint8_t s_op_mode = 3u;
+
+/* g_dxl_ext_pos 的定义放在 ctrl.c(两个版本都编), 这里只引用 */
+
+extern volatile int32_t  g_enc_multi;   /* 多圈累计(14 位计数) */
+extern volatile uint16_t g_enc_th14;    /* 最近单圈 14 位角度 */
+extern volatile uint32_t g_tim2_ticks;  /* 20kHz 节拍(Realtime Tick 用) */
+extern volatile int16_t  g_vel_pll;     /* PLL 速度估计(rpm x10) */
+/* 新的 Return Delay 必须等当前应答发完才生效:
+ * 若立即生效, 这次写请求的应答就会用新延时发送, 主机会按旧延时算超时,
+ * 表现为 "Return Delay Time 只有一定概率改成功"(ID/波特率都稳, 只有它不稳)。 */
+static uint8_t  s_rdt_pending = 0u;
+static uint16_t s_rdt_next = 0u;
+/* 波特率改动必须等应答发完之后再生效, 否则主机收不到回应。
+ * 0 = 无待切换; 否则 = 新波特率索引 + 1 */
+static uint8_t s_baud_pending = 0u;
+
+static uint8_t ct_is_set(uint16_t a)
+{
+    return (uint8_t)((s_ct_set[a >> 3] >> (a & 7u)) & 1u);
+}
+
+static void ct_mark(uint16_t a)
+{
+    s_ct_set[a >> 3] = (uint8_t)(s_ct_set[a >> 3] | (uint8_t)(1u << (a & 7u)));
+}
+
+static void ct_clr(uint16_t a)
+{
+    s_ct_set[a >> 3] = (uint8_t)(s_ct_set[a >> 3] & (uint8_t)~(1u << (a & 7u)));
+}
+
+/* Indirect Address/Data 的上电默认值(官方 XL330):
+ *   Indirect Address 1..28(168..222) = 224..251
+ *   Indirect Data 1..28(224..251)    = 0
+ * 默认地址指向各自对应的 Indirect Data，官方把它作为普通 RAM 使用；
+ * 因此下面的 Indirect Data 读写遇到目标 224~251 时按普通字节存储处理。 */
+static void dxl_indirect_defaults(void)
+{
+    uint8_t k;
+    for(k = 0u; k < 28u; k++)
+    {
+        uint16_t a = (uint16_t)(168u + 2u * k);
+        uint16_t v = (uint16_t)(224u + k);
+        s_ct_ovr[a]          = (uint8_t)(v & 0xFFu);
+        s_ct_ovr[(uint16_t)(a + 1u)] = (uint8_t)(v >> 8);
+        ct_mark(a);
+        ct_mark((uint16_t)(a + 1u));
+        s_ct_ovr[(uint16_t)(224u + k)] = 0u;
+        ct_mark((uint16_t)(224u + k));
+    }
+}
+
+/* 前向声明: dxl_table_get 里会用到(定义在文件后半部分) */
+/* Homing Offset(20, i32) 读取: 直接读覆盖字节, 不依赖 ct_read_le(它定义在后面)。
+ * 没写过就返回 0。 */
+static int32_t dxl_homing(void)
+{
+    if(!ct_is_set(20u) && !ct_is_set(21u) && !ct_is_set(22u) && !ct_is_set(23u)) { return 0; }
+    return (int32_t)((uint32_t)s_ct_ovr[20]
+                   | ((uint32_t)s_ct_ovr[21] << 8)
+                   | ((uint32_t)s_ct_ovr[22] << 16)
+                   | ((uint32_t)s_ct_ovr[23] << 24));
+}
+
+static int32_t dxl_position_now(void);
+
+static int32_t ct_read_le(uint16_t addr, uint8_t n);   /* 定义在后面 */
+
+static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
+{
+    /* ---- Indirect Data(224~251): 转发到 Indirect Address 指向的地址 ----
+     * Indirect Address N(168+2*(N-1)) 存目标地址; 读写 Indirect Data N
+     * (224+N-1) 就等于读写那个目标地址。
+     * 用途: Sync Read 只能读连续内存, 想把不连续的寄存器(比如位置132
+     * 和电流126)一次读回来, 就把它们映射到连续的 Indirect Data 上。
+     * 目标地址落在 224~251 时直接读写该 Indirect Data 自己的 RAM 字节,
+     * 这样官方默认映射(Indirect Address N = 224+N-1)时数据区就是普通 RAM。 */
+    if(addr >= 224u && addr <= 251u)
+    {
+        uint16_t tgt = (uint16_t)(ct_read_le((uint16_t)(168u + 2u * (addr - 224u)), 2u) & 0xFFFFu);
+        uint8_t  v   = 0u;
+        if(tgt >= 224u && tgt <= 251u) { *out = s_ct_ovr[tgt]; return 1u; }
+        if(tgt < 64u || tgt > 251u)    { *out = 0u; return 1u; }
+        (void)dxl_table_get(tgt, &v);
+        *out = v;
+        return 1u;
+    }
+    /* Torque Enable(64) 是"实时状态"寄存器, 必须读硬件真实状态而不是写覆盖值。
+     * 因为 ctrl 里 fault_trip()(过流/过温) 和 ctrl_set_mode() 都会把
+     * s_enabled 清零 —— 如果这里还返回上次写入的值, 主机会看到"已使能"的假象,
+     * 表现为 "Torque Enable 有时生效有时不生效"。 */
+    if(addr == DXL_ADDR_TORQUE_ENABLE)
+    {
+        *out = ctrl_enabled() ? 1u : 0u;
+        return 1u;
+    }
+
+    /* 写过的字节优先(只对已定义且可写的地址生效) */
+    if(addr < 256u && (ct_attr[addr] & 1u) && ct_is_set(addr))
+    {
+        *out = s_ct_ovr[addr];
+        return 1u;
+    }
+    switch(addr)
+    {
+        case DXL_ADDR_MODEL_NUMBER:      *out = (uint8_t)(DXL_MODEL_NUMBER & 0xFFu);       return 1u;
+        case DXL_ADDR_MODEL_NUMBER + 1u: *out = (uint8_t)(DXL_MODEL_NUMBER >> 8);         return 1u;
+          case DXL_ADDR_MODEL_INFO:        *out = (uint8_t)(DXL_MODEL_INFO & 0xFFu);        return 1u;
+          case DXL_ADDR_MODEL_INFO + 1u:   *out = (uint8_t)((DXL_MODEL_INFO >> 8) & 0xFFu);  return 1u;
+          case DXL_ADDR_MODEL_INFO + 2u:   *out = (uint8_t)((DXL_MODEL_INFO >> 16) & 0xFFu); return 1u;
+          case DXL_ADDR_MODEL_INFO + 3u:   *out = (uint8_t)((DXL_MODEL_INFO >> 24) & 0xFFu); return 1u;
+        case DXL_ADDR_FIRMWARE:          *out = DXL_FW_VERSION;                           return 1u;
+        case DXL_ADDR_ID:                *out = s_id;                                     return 1u;
+        case DXL_ADDR_BAUD_RATE:         *out = s_baud;                                   return 1u;
+        case DXL_ADDR_PROTOCOL_TYPE:     *out = DXL_PROTOCOL_TYPE;                        return 1u;
+
+        /* ---- 以下按 XL330-M288 的初值填, 让 Wizard 能正常显示 ---- */
+        case DXL_ADDR_DRIVE_MODE:        *out = 0u;      return 1u;   /* EEPROM 10 */
+        case DXL_ADDR_OP_MODE:           *out = 3u;      return 1u;   /* EEPROM 11: Position Control */
+        case DXL_ADDR_RETURN_DELAY:      *out = 250u;    return 1u;   /* EEPROM 9: 250 x 2us = 500us */
+        case 12u:                        *out = 255u;    return 1u;   /* Secondary ID */
+        case 20u: case 21u: case 22u: case 23u:                       /* Homing Offset (i32) */
+                                         *out = 0u;      return 1u;
+        case 24u: case 25u: case 26u: case 27u:                       /* Moving Threshold */
+        {
+            /* 单位 0.229 rpm, 默认 13 -> 13 x 0.229 = 2.98 rpm ≈ 3 rpm,
+             * 与原来死区转速门限(s_db_vgate=3)对齐。 */
+            uint32_t v = (addr == 24u) ? 13u : 0u;
+            *out = (uint8_t)((v >> ((addr-24u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 31u:                        *out = 70u;     return 1u;   /* Temperature Limit */
+        case 32u:                        *out = 85u;     return 1u;   /* Max Voltage 8.5V */
+        case 33u:                        *out = 0u;      return 1u;
+        case 34u:                        *out = 60u;     return 1u;   /* Min Voltage 6.0V */
+        case 35u:                        *out = 0u;      return 1u;
+        case 36u:                        *out = 0x75u;   return 1u;   /* PWM Limit 885 */
+        case 37u:                        *out = 0x03u;   return 1u;
+        case 38u:                        *out = 0x98u;   return 1u;   /* Current Limit 2200 */
+        case 39u:                        *out = 0x08u;   return 1u;
+        case 40u: case 41u: case 42u: case 43u:                       /* Acceleration Limit */
+                                         *out = 0u;      return 1u;
+        /* Velocity Limit(44) 默认 1000 = 229rpm: 特意放宽, 保证高母线电压下
+         * 速度模式/Wizard 滑块不被过早限制(445 对应 101.9rpm 可能不够);
+         * 同时作为位置环输出速度上限(本工程扩展, 见 dxl_reset_goal_limits). */
+        case 44u:                        *out = 0xE8u;   return 1u;   /* Velocity Limit 1000 = 229rpm */
+        case 45u:                        *out = 0x03u;   return 1u;
+        case 46u: case 47u:              *out = 0u;      return 1u;
+        case 48u:                        *out = 0xFFu;   return 1u;   /* Max Position 4095 */
+        case 49u:                        *out = 0x0Fu;   return 1u;
+        case 50u: case 51u:              *out = 0u;      return 1u;
+        case 52u: case 53u: case 54u: case 55u:                       /* Min Position 0 */
+                                         *out = 0u;      return 1u;
+        case 60u:                        *out = 0u;      return 1u;   /* Startup Config */
+        case 62u:                        *out = ctrl_pwm_slope(); return 1u;   /* PWM Slope: 读实际值 */
+        case 63u:                        *out = 53u;     return 1u;   /* Shutdown */
+
+        /* ---- RAM 区 ---- */
+        case 64u:                        *out = 0u;      return 1u;   /* Torque Enable */
+        case 65u:                        *out = 0u;      return 1u;   /* LED */
+        case 68u:                        *out = 2u;      return 1u;   /* Status Return Level */
+        case 69u:                        *out = s_reg_valid; return 1u;   /* Registered Instr */
+        case 70u:                                                      /* Hardware Error Status */
+        {
+            /* bit0 电压 bit2 过温 bit4 电气 shock bit5 过载 —— 由 ctrl 计算,
+             * 和 Shutdown(63) 用的是同一组位。bit7(0x80) 是 Alert:
+             * 只要有任何错误就置位, 手册要求状态包的 Error 字段也带这个位。 */
+            uint8_t e = ctrl_err_bits();
+            if(e != 0u) { e |= 0x80u; }
+            *out = e;
+            return 1u;
+        }
+        case 76u: case 77u:              *out = (addr==76u)?0x58u:0x02u; return 1u; /* Vel I    6.00 x100 */
+        case 78u: case 79u:              *out = (addr==78u)?0xB8u:0x0Bu; return 1u; /* Vel P   30.00 x100 */
+        case 80u: case 81u:              *out = (addr==80u)?0x32u:0x00u; return 1u; /* Pos D    0.50 x100 */
+        case 82u: case 83u:              *out = (addr==82u)?0xC8u:0x00u; return 1u; /* Pos I    2.00 x100 */
+        case 84u: case 85u:              *out = (addr==84u)?0x20u:0x03u; return 1u; /* Pos P    8.00 x100 */
+        case 88u: case 89u:              *out = 0u;      return 1u;   /* FF2nd */
+        case 90u: case 91u:              *out = 0u;      return 1u;   /* FF1st */
+        case 98u:                        *out = 0u;      return 1u;   /* Bus Watchdog */
+        /* 【诊断】160~161: 主循环最大间隔, 单位 50us (2字节小端) */
+        case 160u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)(g_loop_max_ticks&0xFF); return 1u; }
+        case 161u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)((g_loop_max_ticks>>8)&0xFF); return 1u; }
+        /* 【诊断】162~165: 编码器 CRC 成功计数, 4字节小端。
+         * 原放在 195~198，但那些地址属于官方 Indirect Address 区，
+         * 实现官方默认映射后不能再占用，按 docs/ISR_OPTIMIZATION.md 挪到 160~167。 */
+        case 162u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)(g_enc_good&0xFF); return 1u; }
+        case 163u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)((g_enc_good>>8)&0xFF); return 1u; }
+        case 164u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)((g_enc_good>>16)&0xFF); return 1u; }
+        case 165u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)((g_enc_good>>24)&0xFF); return 1u; }
+        /* 【诊断】166~167: DriveMode 反转前的原始编码器角度(0..16383, 小端) */
+        case 166u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)(g_enc_raw_th14&0xFFu); return 1u; }
+        case 167u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)((g_enc_raw_th14>>8)&0xFFu); return 1u; }
+
+        case 100u: case 101u:            *out = 0u;      return 1u;   /* Goal PWM */
+        case 102u: case 103u:            *out = 0u;      return 1u;   /* Goal Current */
+        case 104u: case 105u: case 106u: case 107u:                   /* Goal Velocity */
+                                         *out = 0u;      return 1u;
+        case 108u: case 109u: case 110u: case 111u:                   /* Profile Acc */
+                                         *out = 0u;      return 1u;
+        case 112u: case 113u: case 114u: case 115u:                   /* Profile Vel */
+                                         *out = 0u;      return 1u;
+        case 116u: case 117u: case 118u: case 119u:                   /* Goal Position */
+                                         *out = 0u;      return 1u;
+        case 120u: case 121u:                                          /* Realtime Tick: 单位 1ms */
+        {
+            /* 手册: "The time span of the real time in milliseconds.
+             *        It is increased by 1 every 1ms." 范围 0~32767 后回绕。
+             * 时基是 TIM2 中断的 20kHz 计数 g_tim2_ticks, 所以要 /20 得毫秒。
+             * (原来直接右移输出原始计数 —— 速度快 20 倍, 且 32 位截断成
+             *  16 位后每 3.28 秒就回绕一次, 与手册的 32.767 秒不符。) */
+            uint16_t ms = (uint16_t)(g_ms_ticks & 0x7FFFu);   /* 0~32767 后回绕 */
+            *out = (uint8_t)((ms >> ((addr-120u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 122u:                                                     /* Moving */
+        {
+            /* 之前直接返回 ctrl_pos_moving(), 那是"轨迹规划器在不在跑"。
+             * 但我们是直接写 ctrl_pos_set_ref() 给目标, 从不启动轨迹规划,
+             * 所以它恒为 0 —— 主站(Wizard)如果靠这个标志决定何时刷新
+             * 位置指针, 就会一直不刷新, 表现成"舵机动完了指针还在原处"。
+             * 改成看"目标与当前的角度差是否超过死区"。 */
+            /* 按手册改为速度判据:
+             *   |Present Velocity(128)| > Moving Threshold(24) -> Moving = 1
+             * Present Velocity 单位 0.229 rpm, Moving Threshold 同单位,
+             * 所以直接比寄存器原始值。g_vel_pll 是 rpm x10。 */
+            int32_t v  = (int32_t)(((float)g_vel_pll * 0.1f) / 0.229f);
+            int32_t th = ct_read_le(24u, 4u);
+            if(v  < 0)    { v  = -v; }
+            if(th < 0)    { th = 0; }
+            if(th > 1023) { th = 1023; }
+            *out = (uint8_t)((v > th) ? 1u : 0u);
+            return 1u;
+            return 1u;
+        }
+        case 123u:                                                    /* Moving Status */
+        {
+            /* 简化实现: bit0 = 正在运动(轨迹在跑或误差超死区)
+             * bit1 = 正在加速 / bit2 = 正在减速, 由轨迹规划的加速度符号给出。 */
+            uint8_t st = 0u, mv = 0u;
+            if(ctrl_pos_moving()) { st |= 0x04u; }
+            (void)dxl_table_get(122u, &mv);               /* 复用 Moving 的定义 */
+            if(mv != 0u) { st |= 0x01u; }
+            *out = st;
+            return 1u;
+        }
+        case 124u: case 125u:                                          /* Present PWM: 885 = 100% */
+        {
+            int32_t v = ((int32_t)ctrl_out() * 885) / 1000;
+            *out = (uint8_t)(((uint32_t)v >> ((addr-124u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 126u: case 127u:                                          /* Present Current: 1 单位 = 1mA */
+        {
+            int16_t v = ctrl_fb_ma();
+            *out = (uint8_t)(((uint16_t)v >> ((addr-126u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 128u: case 129u: case 130u: case 131u:                    /* Present Velocity */
+        {
+            /* XL330 速度单位 = 0.229 rpm; g_vel_pll 单位是 rpm x10
+             * -> val = (g_vel_pll/10) / 0.229 = g_vel_pll * 100 / 229 */
+            int32_t v = ((int32_t)g_vel_pll * 100) / 229;
+            *out = (uint8_t)(((uint32_t)v >> ((addr-128u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 132u: case 133u: case 134u: case 135u:                    /* Present Position */
+        {
+            int32_t v = dxl_position_now();
+            *out = (uint8_t)(((uint32_t)v >> ((addr-132u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 136u: case 137u: case 138u: case 139u:                   /* Velocity Trajectory */
+        {
+            /* 轨迹规划器的当前参考速度, 单位 0.229 rev/min */
+            float v = ctrl_pos_traj_vel();
+            int32_t raw = (int32_t)(v / 0.229f);
+            *out = (uint8_t)(((uint32_t)raw >> ((addr-136u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 140u: case 141u: case 142u: case 143u:                   /* Position Trajectory */
+        {
+            /* 轨迹规划器的当前参考位置, 单位 pulse (4096/rev) */
+            float d = ctrl_pos_traj_pos();
+            int32_t raw = (int32_t)(d * 4096.0f / 360.0f);
+            *out = (uint8_t)(((uint32_t)raw >> ((addr-140u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 144u: case 145u:                                          /* Present Input Voltage */
+        {
+            /* 真实母线电压, 单位 0.1V。原来是写死的 6.0V(0x3C) ——
+             * 我们明明测了 ctrl_vbus_mv(), 却没报出来。 */
+            int32_t mv  = ctrl_vbus_mv();
+            int32_t v10 = (mv > 0) ? (mv / 100) : 0;
+            if(v10 > 0xFFFF) { v10 = 0xFFFF; }
+            *out = (uint8_t)(((uint32_t)v10 >> ((addr-144u)*8u)) & 0xFFu);
+            return 1u;
+        }
+        case 146u:                                                    /* Present Temperature: 1 单位 = 1C */
+        {
+            /* 原来是写死的 25C。g_temp_x10 是主循环测到的真实温度 x10,
+             * 这里换算成整数摄氏度上报。 */
+            int32_t t = g_temp_x10;
+            if(t < 0) { t = 0; }
+            t /= 10;
+            if(t > 255) { t = 255; }
+            *out = (uint8_t)t;
+            return 1u;
+        }
+        case 147u:                       *out = 0u;      return 1u;   /* Backup Ready */
+
+        default:                         *out = 0u;      return 0u;
+    }
+}
+
+/* ---------------- 发送状态包 ---------------- */
+static uint32_t dxl_baud_now(void);
+
+static void dxl_send(uint8_t id, uint8_t err,
+                     const uint8_t *param, uint8_t plen)
+{
+    uint16_t len;
+    uint16_t crc;
+    uint8_t  i = 0;
+    uint8_t  slot;
+    uint8_t *s_tx;
+
+    /* 官方 Secondary ID 语义: 发给副 ID 的指令不回状态包。
+     * 这里的标志只对当前正在处理的这一帧生效。 */
+    if(s_suppress_status != 0u) { return; }
+
+    /* 手册要求: 只要有硬件错误(过压/欠压/过温/过载), 状态包的 Error 字段
+     * 就必须带上 Alert Bit(0x80)。原来的错误码(ACCESS/DATA_RANGE/
+     * DATA_LENGTH)与 Alert 是"或"关系, 两者可以同时出现。
+     * 放在这里统一处理, 所有应答(READ/WRITE/PING/SYNC...)都覆盖到。 */
+    if(ctrl_err_bits() != 0u) { err |= 0x80u; }
+
+    /* 队满则丢最老的, 腾出尾槽 */
+    if(s_txq_cnt >= DXL_TXQ_N) {
+        s_txq_head = (uint8_t)((s_txq_head + 1u) % DXL_TXQ_N);
+        s_txq_cnt--;
+    }
+    slot = (uint8_t)((s_txq_head + s_txq_cnt) % DXL_TXQ_N);
+
+    s_tx = s_txq[slot];
+    s_tx[i++] = 0xFFu;
+    s_tx[i++] = 0xFFu;
+    s_tx[i++] = 0xFDu;
+    s_tx[i++] = 0x00u;
+    s_tx[i++] = id;
+
+    /* Dynamixel 2.0 状态包(官方文档):
+     *   FF FF FD 00 | ID | Len_L Len_H | Instruction(0x55) | ERR | Param1..N | CRC_L CRC_H
+     *   LEN = 1(INST) + 1(ERR) + N(PARAM) + 2(CRC) = 4 + N
+     *   例(PING, ID=1, Model=0x0406, FW=0x26):
+     *   FF FF FD 00 01 07 00 55 00 06 04 26 65 5D
+     */
+    len = (uint16_t)(1u + 1u + plen + 2u);
+    s_tx[i++] = (uint8_t)(len & 0xFFu);
+    s_tx[i++] = (uint8_t)(len >> 8);
+    s_tx[i++] = 0x55u;              /* INST_STATUS */
+    s_tx[i++] = err;                /* 单字节错误码 */
+
+    {
+        uint8_t k;
+        for(k = 0; k < plen; k++) { s_tx[i++] = param[k]; }
+    }
+    crc = dxl_crc16(&s_tx[0], (uint16_t)i);   /* CRC 从帧头开始覆盖 */
+    s_tx[i++] = (uint8_t)(crc & 0xFFu);
+    s_tx[i++] = (uint8_t)(crc >> 8);
+
+    s_txq_len[slot] = i;
+    s_txq_ts[slot]  = dxl_now_us();
+    s_txq_cnt++;
+    s_tx_queued++;
+}
+
+/* ---------------- 处理一帧 ---------------- */
+/* DXL Operating Mode -> 内部 ctrl 模式。0xFF = 不支持 */
+static uint8_t dxl_opmode_to_ctrl(uint8_t m)
+{
+    switch(m)
+    {
+        case 0u:  return CTRL_MODE_CURRENT;    /* Current Control */
+        case 1u:  return CTRL_MODE_VELOCITY;   /* Velocity Control */
+        case 3u:  return CTRL_MODE_POSITION;   /* Position Control (单圈) */
+        case 4u:  return CTRL_MODE_POSITION;   /* Extended Position (多圈) */
+        case 5u:  return CTRL_MODE_POSITION;   /* Current-based Position */
+        case 16u: return CTRL_MODE_DUTY;       /* PWM Control */
+        default:  return 0xFFu;
+    }
+}
+
+/* 当前 DXL 位置(4096 = 360°)
+ *   单圈模式(3): 0~4095, 直接用单圈 14 位角度 / 4, 不累积误差
+ *   扩展模式(4): 用多圈累计值 / 4, 可正可负
+ */
+/* Homing Offset(20, i32): 编码器零点与"用户 0 点"之差, 单位 1 pulse。
+ * 之前这个寄存器只有默认值、没有任何地方使用, 所以"重设 0 点"无效。
+ * 语义(与 ROBOTIS 一致):
+ *   Present Position = 编码器原始位置 - Homing Offset
+ *   内部驱动目标     = Goal Position + Homing Offset */
+
+static int32_t dxl_position_now(void)
+{
+    int32_t raw, v, h = dxl_homing();
+    /* 手册: 模式 4(Extended Position) 和模式 5(Current-based Position)
+     * 都支持 ±256 圈 -> 都是多圈, 位置线性不折回。以前只判模式 4,
+     * 模式 5 的位置被 %4096 折回: 目标 8079 时 8079%4096=3983,
+     * 和起点几乎一样, 看起来像"电机没动", 其实动了。 */
+    if(s_op_mode == 4u || s_op_mode == 5u)
+    {
+        raw = (int32_t)(g_enc_multi / 4);       /* 多圈: 线性, 不折 */
+        return raw - h;
+    }
+    raw = (int32_t)(g_enc_th14 / 4u);
+    v = raw - h;
+    v %= 4096;                                  /* 单圈: 折回 0~4095 */
+    if(v < 0) { v += 4096; }
+    return v;
+}
+
+/* 前向声明: dxl_handle 里会调用(定义在文件后半部分) */
+static uint8_t dxl_table_set(uint16_t addr, uint8_t val);
+static void    dxl_apply_goals(uint16_t addr, uint16_t n);
+
+/* ---- P2: Status Return Level(68) 语义 ----
+ *   0 = 除 PING 外一律不回
+ *   1 = 只对 READ 回
+ *   2 = 全部回(默认, 与 XL330 一致)
+ * 广播 ID 本来就不回, 这条只作用于单播。 */
+static uint8_t dxl_should_reply(uint8_t inst)
+{
+    uint8_t lvl = 2u;
+    if(inst == DXL_INST_PING) { return 1u; }
+    (void)dxl_table_get(DXL_ADDR_STATUS_RETURN_LEVEL, &lvl);
+    if(lvl == 0u) { return 0u; }
+    if(lvl == 1u) { return (uint8_t)(inst == DXL_INST_READ); }
+    return 1u;
+}
+
+static void dxl_handle(uint8_t *f, uint16_t flen)
+{
+    uint8_t  id   = f[4];
+    uint16_t len  = (uint16_t)(f[5] | ((uint16_t)f[6] << 8));
+    uint8_t  inst = f[7];
+    uint8_t  plen;
+    uint8_t *param = &f[8];
+    static uint8_t out[256];
+
+    /* LEN 至少有 LEN(2)+INST(1)+CRC(2) = 5 */
+    if(len < 3u) { return; }
+
+    /* 诊断: 记录帧 */
+    if(g_log_n < DXL_LOG_N) {
+        g_log_id[g_log_n]   = id;
+        g_log_inst[g_log_n] = inst;
+        g_log_len[g_log_n]  = (uint8_t)(len > 255u ? 255u : len);
+        g_log_n++;
+    } else {
+        g_log_extra++;
+    }
+    plen = (uint8_t)(len - 3u);                  /* LEN = 2(LEN字节) + 1(INST) + N */
+
+    /* ID 过滤: 主 ID / 有效的 Secondary ID / 广播。
+     * 主 ID 与 Secondary ID 相同时，按官方说明主 ID 优先。
+     * Secondary ID 只有在 0~252 时才有效；253~255 表示关闭。 */
+    s_req_secondary = 0u;
+    s_suppress_status = 0u;
+    {
+        uint8_t sec_active = (uint8_t)((s_secondary_id <= 252u) ? 1u : 0u);
+        uint8_t is_secondary = (uint8_t)((sec_active != 0u) &&
+                                         (id == s_secondary_id) &&
+                                         (id != s_id));
+        if((id != s_id) && (is_secondary == 0u) && (id != DXL_BROADCAST_ID))
+        {
+            return;
+        }
+        if(is_secondary != 0u)
+        {
+            s_req_secondary = 1u;
+            s_suppress_status = 1u;
+        }
+    }
+
+    /* P3: 收到发给自己的有效指令 -> 喂看门狗。
+     * 【不要在这里清 g_wd_tripped】手册规定 Bus Watchdog 超时后错误状态
+     * 会保持(Bus Watchdog(98) 读作 -1), 只有写 Bus Watchdog(98)=0 才清除。
+     * 原来这里顺手清标志, 导致超时后只要收到任何一帧, Goal 寄存器就
+     * 重新变成可写, 与手册不符。 */
+    s_wd_last_ms = DXL_WD_NOW_MS();
+
+    switch(inst)
+    {
+        case DXL_INST_PING:
+        #if DXL_ECHO_TEST
+            /* 诊断: 原样回显请求帧(和回环测试一致) */
+            {
+                uint16_t q;
+                uint8_t  sl;
+                if(s_txq_cnt >= DXL_TXQ_N) {
+                    s_txq_head = (uint8_t)((s_txq_head + 1u) % DXL_TXQ_N); s_txq_cnt--;
+                }
+                sl = (uint8_t)((s_txq_head + s_txq_cnt) % DXL_TXQ_N);
+                for(q = 0; q < flen && q < DXL_TXQ_SLOT; q++) { s_txq[sl][q] = f[q]; }
+                s_txq_len[sl] = (uint16_t)((flen < DXL_TXQ_SLOT) ? flen : DXL_TXQ_SLOT);
+                s_txq_ts[sl]  = dxl_now_us();
+                s_txq_cnt++;
+                s_tx_queued++;
+            }
+            break;
+        #endif
+        {
+            /* PING 状态包参数 3 个(官方): Model LSB, Model MSB, 固件版本 */
+            out[0] = (uint8_t)(DXL_MODEL_NUMBER & 0xFFu);
+            out[1] = (uint8_t)(DXL_MODEL_NUMBER >> 8);
+            out[2] = (uint8_t)DXL_FW_VERSION;
+            /* 广播 PING 也要回复 —— Dynamixel Wizard 的扫描就是靠这个:
+             * 发 ID=0xFE 的 PING, 总线上每个设备用自己的 ID 应答。
+             * 跳过广播的话 Wizard 就扫不到设备。 */
+            {
+                uint8_t rid = (id == DXL_BROADCAST_ID) ? s_id : id;
+                dxl_send(rid, 0u, out, 3u);
+            }
+            break;
+        }
+        case DXL_INST_READ:
+        {
+            uint16_t addr, n, k;
+            uint8_t  ok = 1u;
+            if(plen < 4u) { break; }
+            addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
+            n    = (uint16_t)(param[2] | ((uint16_t)param[3] << 8));
+            if(n > sizeof(out)) { n = sizeof(out); }
+            /* 未定义地址返回 0 而不是报错 —— Wizard 会一次性读一大块控制表,
+             * 中间只要有一个地址未定义就报 DATA_RANGE 的话, 它会认为设备异常。 */
+            for(k = 0; k < n; k++)
+            {
+                dxl_table_get((uint16_t)(addr + k), &out[k]);
+            }
+            /* 注意: READ 的应答里 ERR 字段用 DATA_RANGE 表示地址非法 */
+            if(id != DXL_BROADCAST_ID && dxl_should_reply(inst))
+            {
+                dxl_send(id, (uint8_t)(ok ? 0u : DXL_ERR_DATA_RANGE), out, (uint8_t)n);
+            }
+            break;
+        }
+        case DXL_INST_WRITE:
+        {
+            uint16_t addr, k, n;
+            uint8_t  err = 0u;
+
+            /* LEN = 1(INST) + 2(ADDR) + N(DATA) + 2(CRC) -> plen = 2 + N */
+            if(plen < 3u)                    /* 至少 2 字节地址 + 1 字节数据 */
+            {
+                if(id != DXL_BROADCAST_ID) { dxl_send(id, DXL_ERR_DATA_LENGTH, 0, 0u); }
+                break;
+            }
+            addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
+            n    = (uint16_t)(plen - 2u);
+
+            for(k = 0; k < n; k++)
+            {
+                uint8_t e = dxl_table_set((uint16_t)(addr + k), param[2 + k]);
+                if(e != 0u) { err = e; }     /* 记录第一个/最后一个错误, 继续写完 */
+            }
+
+            /* 整组字节写完后才把目标值应用到控制环。必须在 for 之后:
+             * 多字节寄存器按字节写入, 中途的中间值不能拿去驱动电机 */
+            if(err == 0u) { dxl_apply_goals(addr, n); }
+
+            /* 广播写不回状态包; Status Return Level 也决定要不要回 */
+            if(id != DXL_BROADCAST_ID && dxl_should_reply(inst)) { dxl_send(id, err, 0, 0u); }
+            break;
+        }
+        /* -------------------- Sync Write (0x83) --------------------
+         * 参数: ADDR_L ADDR_H  LEN_L LEN_H  [ID1 DATA(LEN)] [ID2 DATA(LEN)] ...
+         * 一帧给多个设备写同一段寄存器 —— 多舵机系统的标准做法。
+         * 广播指令, 不回状态包。 */
+        case DXL_INST_SYNC_WRITE:
+        {
+            uint16_t addr, len, p, k;
+            uint8_t  err = 0u;
+
+            if(plen < 4u) { break; }
+            addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
+            len  = (uint16_t)(param[2] | ((uint16_t)param[3] << 8));
+            if(len == 0u || len > 32u) { break; }
+
+            p = 4u;
+            while((uint16_t)(p + 1u + len) <= plen)
+            {
+                uint8_t did = param[p];
+                /* 只处理自己; 广播 ID 也接受 */
+                if((did == s_id) || (did == DXL_BROADCAST_ID))
+                {
+                    for(k = 0; k < len; k++)
+                    {
+                        uint8_t e = dxl_table_set((uint16_t)(addr + k), param[p + 1u + k]);
+                        if(e != 0u) { err = e; }
+                    }
+                    if(err == 0u) { dxl_apply_goals(addr, len); }
+                }
+                p = (uint16_t)(p + 1u + len);
+            }
+            s_unknown += 0u;   /* 广播, 不回包 */
+            break;
+        }
+
+        /* -------------------- Bulk Write (0x93) --------------------
+         * 参数: [ID1 ADDR_L ADDR_H LEN_L LEN_H DATA(LEN1)] [ID2 ...] ...
+         * 每个设备可以写不同的地址和长度。广播指令, 不回状态包。 */
+        case DXL_INST_BULK_WRITE:
+        {
+            uint16_t p = 0u;
+            uint8_t  err = 0u;
+
+            while((uint16_t)(p + 5u) <= plen)
+            {
+                uint8_t  did  = param[p];
+                uint16_t addr = (uint16_t)(param[p+1] | ((uint16_t)param[p+2] << 8));
+                uint16_t len  = (uint16_t)(param[p+3] | ((uint16_t)param[p+4] << 8));
+                uint16_t k;
+
+                if(len == 0u || len > 32u) { break; }
+                if((uint16_t)(p + 5u + len) > plen) { break; }
+
+                if((did == s_id) || (did == DXL_BROADCAST_ID))
+                {
+                    for(k = 0; k < len; k++)
+                    {
+                        uint8_t e = dxl_table_set((uint16_t)(addr + k), param[p + 5u + k]);
+                        if(e != 0u) { err = e; }
+                    }
+                    if(err == 0u) { dxl_apply_goals(addr, len); }
+                }
+                p = (uint16_t)(p + 5u + len);
+            }
+            break;
+        }
+
+        /* -------------------- Sync Read (0x82) --------------------
+         * 参数: ADDR_L ADDR_H  LEN_L LEN_H  ID1 ID2 ID3 ...
+         * 手册: "Status Packet will be returned in order, according to
+         *        input ID in the Instruction Packet."
+         * 主机端(dynamixel_sdk)只发不收, 之后按 ID 顺序挨个 readRx,
+         * 且超时 = 单包时长 x N + 32ms(LATENCY_TIMER*2), 几乎没有时序压力。
+         * 所以每个设备必须自己算出"我在列表里排第几", 按索引错开回包。 */
+        case DXL_INST_SYNC_READ:
+        {
+            uint16_t addr, len, k, idx, cnt;
+
+            if(plen < 5u) { break; }
+            addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
+            len  = (uint16_t)(param[2] | ((uint16_t)param[3] << 8));
+            if(len == 0u || len > sizeof(out)) { break; }
+
+            cnt = (uint16_t)(plen - 4u);          /* ID 个数 */
+            for(idx = 0; idx < cnt; idx++)
+            {
+                if(param[4u + idx] != s_id) { continue; }
+
+                if(dxl_should_reply(DXL_INST_READ))
+                {
+                    for(k = 0; k < len; k++)
+                    {
+                        (void)dxl_table_get((uint16_t)(addr + k), &out[k]);
+                    }
+                    dxl_send(s_id, 0u, out, (uint8_t)len);
+
+                    /* 按索引错开: idx * 单包传输时长 * 1.5 余量 */
+                    if(idx > 0u)
+                    {
+                        uint32_t slot_us = ((uint32_t)(11u + len) * 10u * 1000000u) / dxl_baud_now();
+                        uint32_t extra   = (uint32_t)idx * slot_us * 3u / 2u;
+                        uint8_t  sl = (uint8_t)((s_txq_head + s_txq_cnt - 1u) % DXL_TXQ_N);
+                        s_txq_ts[sl] = (uint16_t)(s_txq_ts[sl] + (uint16_t)extra);
+                    }
+                }
+                break;                             /* 只处理一次 */
+            }
+            break;
+        }
+
+        /* -------------------- Bulk Read (0x92) --------------------
+         * 参数: [ID1 ADDR1(2) LEN1(2)] [ID2 ADDR2(2) LEN2(2)] ...
+         * 每个设备可以读不同地址/长度; 同样按索引错开回包。 */
+        case DXL_INST_BULK_READ:
+        {
+            uint16_t p = 0u, idx = 0u;
+
+            while((uint16_t)(p + 5u) <= plen)
+            {
+                uint8_t  did  = param[p];
+                uint16_t addr = (uint16_t)(param[p+1] | ((uint16_t)param[p+2] << 8));
+                uint16_t len  = (uint16_t)(param[p+3] | ((uint16_t)param[p+4] << 8));
+
+                if(len == 0u || len > sizeof(out)) { break; }
+                if((uint16_t)(p + 5u) > plen)     { break; }
+
+                if(did == s_id)
+                {
+                    uint16_t k;
+                    if(dxl_should_reply(DXL_INST_READ))
+                    {
+                        for(k = 0; k < len; k++)
+                        {
+                            (void)dxl_table_get((uint16_t)(addr + k), &out[k]);
+                        }
+                        dxl_send(s_id, 0u, out, (uint8_t)len);
+                        if(idx > 0u)
+                        {
+                            uint32_t slot_us = ((uint32_t)(11u + len) * 10u * 1000000u) / dxl_baud_now();
+                            uint32_t extra   = (uint32_t)idx * slot_us * 3u / 2u;
+                            uint8_t  sl = (uint8_t)((s_txq_head + s_txq_cnt - 1u) % DXL_TXQ_N);
+                            s_txq_ts[sl] = (uint16_t)(s_txq_ts[sl] + (uint16_t)extra);
+                        }
+                    }
+                    break;
+                }
+                p = (uint16_t)(p + 5u + len);
+                idx++;
+            }
+            break;
+        }
+
+        /* Reg Write (0x04): 登记一条 WRITE, 暂不执行 */
+        case DXL_INST_REG_WRITE:
+        {
+            uint16_t addr, k, n;
+            if(plen < 3u) { break; }
+            addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
+            n    = (uint16_t)(plen - 2u);
+            if(n > sizeof(s_reg_data)) { n = sizeof(s_reg_data); }
+            for(k = 0; k < n; k++) { s_reg_data[k] = param[2 + k]; }
+            s_reg_addr  = addr;
+            s_reg_len   = n;
+            s_reg_valid = 1u;
+            if(id != DXL_BROADCAST_ID) { dxl_send(id, 0u, 0, 0u); }
+            break;
+        }
+
+        /* Action (0x05): 执行之前登记的指令。
+         * 常用手法: 多个舵机各自 Reg Write 登记目标, 主机再发一条
+         * 【广播 ACTION】, 所有舵机同时开始动 —— 真正的同步启动。 */
+        case DXL_INST_ACTION:
+        {
+            if(s_reg_valid)
+            {
+                uint16_t k;
+                uint8_t  err = 0u;
+                for(k = 0; k < s_reg_len; k++)
+                {
+                    uint8_t e = dxl_table_set((uint16_t)(s_reg_addr + k), s_reg_data[k]);
+                    if(e != 0u) { err = e; }
+                }
+                if(err == 0u) { dxl_apply_goals(s_reg_addr, s_reg_len); }
+                s_reg_valid = 0u;
+            }
+            if(id != DXL_BROADCAST_ID) { dxl_send(id, 0u, 0, 0u); }
+            break;
+        }
+
+        /* FACTORY_RESET (0x06): 恢复本工程出厂默认并自动重启。
+         * 官方参数:
+         *   0xFF = 复位所有; 0x01 = 除 ID 外全部复位;
+         *   0x02 = 除 ID 和 Baud Rate 外全部复位。
+         * 官方安全限制: 广播 ID + 0xFF 不执行。
+         * 重启后由备份寄存器标记驱动 4 次 LED 闪烁。 */
+        case DXL_INST_FACTORY_RESET:
+        {
+            uint16_t a;
+            uint8_t  opt;
+            uint8_t  saved_id = s_id;
+            uint8_t  saved_baud = s_baud;
+
+            if(plen < 1u)
+            {
+                if(id != DXL_BROADCAST_ID) { dxl_send(id, DXL_ERR_DATA_LENGTH, 0, 0u); }
+                break;
+            }
+            opt = param[0];
+            if(opt != 0xFFu && opt != 0x01u && opt != 0x02u)
+            {
+                if(id != DXL_BROADCAST_ID) { dxl_send(id, DXL_ERR_DATA_LIMIT, 0, 0u); }
+                break;
+            }
+            if((id == DXL_BROADCAST_ID) && (opt == 0xFFu))
+            {
+                break;                       /* 官方: 广播 + Reset All 不执行 */
+            }
+
+            for(a = 0; a < 64u; a++)
+            {
+                if(ct_attr[a] & 1u)
+                {
+                    s_ct_ovr[a] = 0u;
+                    ct_clr((uint16_t)a);      /* 清覆盖标记 -> 回到固件默认值 */
+                }
+            }
+            dxl_indirect_defaults();          /* RAM 区 Indirect Address/Data 也回默认 */
+            if(opt == 0xFFu)
+            {
+                s_id   = 1u;                     /* 固件默认 ID */
+                s_baud = 6u;                     /* 工程默认 4 Mbps */
+            }
+            else if(opt == 0x01u)
+            {
+                s_id   = saved_id;               /* 保留 ID */
+                s_baud = 6u;                     /* 其余复位, 包括 Baud */
+                s_ct_ovr[7] = saved_id;          /* 让 ID 读回和落盘都保持原值 */
+                ct_mark(7u);
+            }
+            else
+            {
+                s_id   = saved_id;               /* 保留 ID */
+                s_baud = saved_baud;             /* 保留 Baud */
+                s_ct_ovr[7] = saved_id;
+                ct_mark(7u);
+                s_ct_ovr[8] = saved_baud;
+                ct_mark(8u);
+            }
+            s_rdt_us      = 500u;                /* 250 x 2us */
+            s_rdt_next    = 500u;
+            s_rdt_pending = 0u;
+            s_baud_pending = 0u;
+            s_op_mode     = 3u;
+            s_drive_mode  = 0u;
+            g_drive_dir   = 0u;
+            g_dxl_ext_pos = 0u;
+            ctrl_set_mode(CTRL_MODE_POSITION);
+            ctrl_pos_set_multiturn(0u);
+            ctrl_pos_set_ref(ctrl_pos_fb());
+            dxl_reset_goal_limits();             /* Goal Current/PWM 回到 Limit */
+            s_cfg_dirty = 1u;                    /* 新的默认值落盘后再自动重启 */
+            s_cfg_dirty_ms = DXL_WD_NOW_MS();
+            s_cfg_retry = 0u;
+            s_factory_reset_req = 1u;
+            if(id != DXL_BROADCAST_ID) { dxl_send(id, 0u, 0, 0u); }
+            break;
+        }
+
+        /* REBOOT (0x08): 清掉 Shutdown 锁存, 让电机可以重新使能。
+        /* REBOOT (0x08): 【真正重启 MCU】
+         * 手册: REBOOT 会重启舵机 —— RAM 里的设置(Torque Enable/Goal 等)
+         * 清回默认, EEPROM 重新读取, 错误位清除。不是"只清错误"。
+         * 先回应答, 实际复位在 dxl_cfg_poll() 里等 TX 队列排空后执行,
+         * 保证状态包完整发出。 */
+        case DXL_INST_REBOOT:
+            ctrl_clear_fault();
+            if(id != DXL_BROADCAST_ID) { dxl_send(id, 0u, 0, 0u); }
+            s_reboot_req = 1u;
+            break;
+
+          default:
+              s_unknown++;
+              if(id != DXL_BROADCAST_ID)
+              {
+                  dxl_send(id, DXL_ERR_ACCESS, 0, 0u);
+              }
+              break;
+      }
+      s_suppress_status = 0u;
+      s_req_secondary = 0u;
+  }
+
+/* ---------------- 接收状态机 ---------------- */
+void dxl_rx_byte(uint8_t c)
+{
+    g_raw_total++;
+    /* 环形缓冲: 保留最近 DXL_RAW_N 个字节(不过滤, 保证帧结构完整) */
+    g_raw_buf[g_raw_pos] = c;
+    g_raw_pos = (uint16_t)((g_raw_pos + 1u) % DXL_RAW_N);
+    if(g_raw_n < DXL_RAW_N) { g_raw_n++; }
+    s_rxbytes++;
+    /* 帧头: FF FF FD 00 */
+    if(s_hdr < 4u)
+    {
+        static const uint8_t hdr[4] = { 0xFFu, 0xFFu, 0xFDu, 0x00u };
+        if(c == hdr[s_hdr]) { s_hdr++; }
+        else                { s_hdr = (c == 0xFFu) ? 1u : 0u; }
+        return;
+    }
+
+    if(s_rxlen >= DXL_RXBUF_MAX) { s_hdr = 0u; s_rxlen = 0u; return; }
+    s_rx[s_rxlen++] = c;
+
+    /* 帧头之后至少需要: ID(1) LEN(2) INST(1) CRC(2) = 6 字节 */
+    if(s_rxlen >= 6u)
+    {
+        uint16_t len = (uint16_t)(s_rx[1] | ((uint16_t)s_rx[2] << 8));
+        uint16_t total;
+        /* LEN 定义(Dynamixel 2.0): 从 LEN 字段本身算起, 到最后一个参数为止,
+         * 即 LEN = 2(LEN字节) + 1(INST) + N(PARAM), 不含 ID 和 CRC。
+         *   PING 帧: FF FF FD 00 | 01 | 03 00 | 01 | CRC  -> LEN=3
+         * s_rx 从帧头之后开始, 所以总字节数 = 1(ID) + LEN + 2(CRC) = LEN + 3 */
+        if(len < 3u || len > (DXL_RXBUF_MAX - 3u)) { s_hdr = 0u; s_rxlen = 0u; return; }
+        total = (uint16_t)(3u + len);
+        if(s_rxlen >= total)
+        {
+            uint16_t crc_rx = (uint16_t)(s_rx[total - 2u] | ((uint16_t)s_rx[total - 1u] << 8));
+            /* 先算帧头 FF FF FD 00, 再接 s_rx(ID..最后一个参数) */
+            uint16_t crc_c  = dxl_crc16_seed(dxl_crc16(dxl_hdr, 4u), s_rx, (uint16_t)(total - 2u));
+#if DXL_SKIP_CRC
+            if(1)   /* 诊断: 暂时不校验 CRC */
+#else
+            if(crc_rx == crc_c)
+#endif
+            {
+                s_frames++;
+#if DXL_DEBUG
+                {
+                    uint16_t q;
+                    printf("[DXL RX %u] FF FF FD 00 ", (unsigned)s_frames);
+                    for(q = 0; q < total; q++) { printf("%02X ", s_rx[q]); }
+                    printf("\r\n");
+                }
+#endif
+                /* 组装成含帧头的完整帧给 dxl_handle 用 */
+                {
+                    /* 不在这里(ISR里)处理 —— 只把整帧存起来置标志,
+                     * 由主循环的 dxl_poll() 调 dxl_handle()。
+                     * 这和回环测试的结构一致(ISR 只累积+置标志,
+                     * 校验和应答都在主循环做)。 */
+                    uint8_t k;
+                    uint8_t slot;
+                    if(s_rxq_cnt >= DXL_RXQ_N)      /* 队列满则丢最老的 */
+                    {
+                        s_rxq_head = (uint8_t)((s_rxq_head + 1u) % DXL_RXQ_N);
+                        s_rxq_cnt--;
+                    }
+                    slot = (uint8_t)((s_rxq_head + s_rxq_cnt) % DXL_RXQ_N);
+                    s_rxq[slot][0] = 0xFFu; s_rxq[slot][1] = 0xFFu;
+                    s_rxq[slot][2] = 0xFDu; s_rxq[slot][3] = 0x00u;
+                    for(k = 0; k < (uint8_t)total; k++) { s_rxq[slot][4u + k] = s_rx[k]; }
+                    s_rxq_len[slot] = (uint16_t)(total + 4u);
+                    s_rxq_cnt++;
+                }
+            }
+            else
+            {
+                s_badcrc++;
+#if DXL_DEBUG
+                printf("[DXL CRC bad] got=%04X calc=%04X\r\n", crc_rx, crc_c);
+#endif
+            }
+            s_hdr = 0u; s_rxlen = 0u;
+        }
+    }
+}
+
+/* 波特率索引 -> 实际波特率(Protocol 2.0 定义) */
+static uint32_t dxl_baud_from_index(uint8_t idx)
+{
+    switch(idx)
+    {
+        case 0u: return 9600u;
+        case 1u: return 57600u;
+        case 2u: return 115200u;
+        case 3u: return 1000000u;
+        case 4u: return 2000000u;
+        case 5u: return 3000000u;
+        case 6u: return 4000000u;
+        default: return 0u;
+    }
+}
+
+/* 从控制表拼一个多字节小端值(带符号扩展) */
+static int32_t ct_read_le(uint16_t addr, uint8_t n)
+{
+    int32_t v = 0;
+    uint8_t k, b;
+    for(k = 0; k < n; k++)
+    {
+        b = 0u;
+        (void)dxl_table_get((uint16_t)(addr + k), &b);
+        v |= ((int32_t)b) << (8u * (uint32_t)k);
+    }
+
+    if(n < 4u)
+    {
+        int32_t sign = (int32_t)1 << (8u * (uint32_t)n - 1u);
+        if(v & sign) { v -= (sign << 1); }
+    }
+    return v;
+}
+
+/* 应用速度模式的 Goal Velocity，并按 Velocity Limit(44) 做有效值钳位。
+ *
+ * XL330 e-Manual:
+ *   Goal Velocity(104) Range = -Velocity Limit(44) ~ Velocity Limit(44)
+ *   "Goal Velocity(104) can not exceed Velocity Limit(44)."
+ *   https://docs.robotis.com/docs/dxl/model_reference/x_series/xl_series/xl330-m288/
+ * 因此这里按当前 Velocity Limit 对有效给定做钳位；读取 Goal Velocity 时
+ * 仍保留主机写入的原始值(与 Goal PWM/Goal Current 的现有实现一致)。
+ * 单位：Goal Velocity 和 Velocity Limit 都是 0.229 rpm/单位。 */
+static void dxl_apply_goal_velocity(void)
+{
+    int32_t v   = ct_read_le(104u, 4u);
+    int32_t lim = ct_read_le(44u, 4u);
+
+    if(lim < 0)    { lim = 0; }
+    if(lim > 2047) { lim = 2047; }
+    if(v >  lim) { v =  lim; }
+    if(v < -lim) { v = -lim; }
+    ctrl_vel_set_ref((float)v * 0.229f);
+}
+
+/* 一次 WRITE 处理完之后, 把"动作类"多字节寄存器应用到控制环。 */
+static void dxl_apply_goals(uint16_t addr, uint16_t n)
+{
+    uint16_t end = (uint16_t)(addr + n);      /* 写入区间 [addr, end) */
+
+    /* Goal PWM (100, 2 字节, i16): RAM 里的"当前 PWM 上限"。
+     * 单位换算: XL330 用 885 = 100%, 我们内部用 1000 permil = 100%
+     *   s_limit = |GoalPWM| * 1000 / 885   (钳到 0~1000)
+     * 它才是电流环真正的占空比上限; PWM Limit(36) 只是它的复位源。 */
+    if(addr <= 100u && end >= 102u)
+    {
+        /* 【必须按有符号解析并保留符号】
+         * ct_read_le 返回无符号, -300 存成 0xFED4 会变成 65236;
+         * 而原来还有一句 if(v<0) v=-v; 直接取了绝对值 ——
+         * 结果 Goal PWM 只能单向, 写 -300 读回 +299。 */
+        int32_t v   = (int16_t)ct_read_le(100u, 2u);   /* 符号扩展 */
+        int32_t mag;
+        if(v >  885) { v =  885; }
+        if(v < -885) { v = -885; }
+        mag = (v < 0) ? -v : v;
+        ctrl_set_limit((uint16_t)((mag * 1000) / 885));      /* 电流环限幅用幅值 */
+        ctrl_set_duty((int16_t)((v * 1000) / 885));          /* PWM 模式: 保留符号 */
+    }
+
+    /* Goal Current (102, 2 字节, i16): RAM 里的"当前电流上限"。
+     * 语义按模式区分(与 XL330 一致):
+     *   模式 0 (Current Control)      -> 直接就是电流给定
+     *   其他模式(位置/速度/PWM)        -> 速度环的输出电流限幅 s_vimax
+     * 切换模式时由 Current Limit(38) 复位。 */
+    if(addr <= 102u && end >= 104u)
+    {
+        int32_t v = ct_read_le(102u, 2u);
+        int32_t a;
+        if(v >  2500) { v =  2500; }
+        if(v < -2500) { v = -2500; }
+        a = (v < 0) ? -v : v;
+        /* 按方案 C: 只有模式 0(直接给定) 和模式 5(作限幅) 用 Goal Current;
+         * 其他模式只用 Current Limit(38), Goal Current 写了也不影响控制。 */
+        if(s_op_mode == 0u)      { ctrl_set_ref_ma((int16_t)v); }
+        else if(s_op_mode == 5u) { ctrl_vel_set_imax((uint16_t)a); }
+    }
+
+    /* Goal Velocity (104, 4 字节, i32): 0.229 rpm/单位 */
+    if(addr <= 104u && end >= 108u)
+    {
+        dxl_apply_goal_velocity();
+    }
+
+    /* Velocity Limit(44) 改动后立即重新钳位已写入的 Goal Velocity。
+     * 否则速度模式的当前给定会继续使用旧限值，直到主机重新写 Goal Velocity。 */
+    if(addr <= 47u && end > 44u)
+    {
+        dxl_apply_goal_velocity();
+    }
+
+    /* Goal Position (116, 4 字节, i32): 4096 = 360 deg
+     * 注意: 条件放宽成"只要写到 116~119 范围内就应用"。主机(尤其 Wizard)
+     * 有可能把 4 字节拆成两次写, 严格要求覆盖全部 4 字节会导致漏应用 ——
+     * 表现就是"点了目标偶尔不生效, 指针跳过去又弹回原值"。 */
+      /* Current Limit(38, 2B) / Temperature Limit(31, 1B):
+       * 目标、限值都是 EEPROM 区寄存器, 写入要求 Torque=0, 这里写完就应用。
+       * 范围(用户定): 电流 0~2500mA, 温度 0~100C。0 = 关闭该项保护。 */
+      /* ---- Profile Velocity(112) / Profile Acceleration(108) ----
+       * 单位换算:
+       *   Profile Velocity      : 0.229 rev/min  -> rpm = raw * 0.229
+       *   Profile Acceleration : 214.577 rev/min^2 -> rpm/s
+       *                          手册定义 1 [rev/min^2] = 214.577
+       *                          -> rpm/s = raw * 214.577 / 60
+       * Profile Velocity = 0 表示不使用轨迹(直接跳变), 与真机一致。 */
+      if((addr <= 111u && end > 108u) || (addr <= 115u && end > 112u))
+      {
+          float pv = (float)ct_read_le(112u, 4u) * 0.229f;          /* rpm */
+          float pa = (float)ct_read_le(108u, 4u) * 214.577f / 60.0f; /* rpm/s */
+          if(pv < 0.0f) { pv = 0.0f; }
+          if(pa < 0.0f) { pa = 0.0f; }
+          ctrl_pos_prof(pv, pa);
+      }
+
+      /* ---- Feedforward 1st(90) / 2nd(88) ----
+       * 换算: 统一用 /100, 和 Position PID(80/82/84) 的系数保持一致 ——
+       * 上位机调参时所有增益同一比例, 不会出现"这个除4那个除100"的混乱。
+       * (官方对 FF 用 /4、对 PID 用 /128、/65536、/16 各不相同, 但那些
+       *  是对应真机内部无量纲增益; 我们的内部增益单位不同, 只求自身一致。)
+       *   1st(90) = 速度前馈,  对应我们的 s_pkv * s_pref_d
+       *   2nd(88) = 加速度前馈, 对应我们的 s_pka * s_pref_dd
+       * 都是基于【期望轨迹】的导数, 所以只有启用 Profile Velocity(112)
+       * 走轨迹规划时才有意义 —— 直接跳变时 s_pref_d/dd 为 0, 前馈不起作用。
+       * 注意: ctrl 里的 s_kff 是母线电压补偿, 和这两个无关, 别混。 */
+      if(addr <= 91u && end > 88u)
+      {
+          ctrl_pos_set_ff((float)ct_read_le(90u, 2u) / 100.0f,   /* 速度前馈 */
+                          (float)ct_read_le(88u, 2u) / 100.0f);  /* 加速度前馈 */
+      }
+
+      /* ---- 增益寄存器(76~85): 数值 = 内部增益 x 10 ----
+       * 都是 2 字节寄存器, 逐字节写时中间值无意义, 所以在这里成组应用。
+       * 单元换算: internal = raw / 100 (统一系数 x100, 分辨率 0.01)。 */
+      if(addr <= 85u && end > 76u)
+      {
+          float k = 1.0f / 100.0f;
+          ctrl_vel_set_gains((float)ct_read_le(78u,2u) * k,   /* Vel P */
+                             (float)ct_read_le(76u,2u) * k);  /* Vel I */
+          ctrl_pos_set_gains((float)ct_read_le(84u,2u) * k,   /* Pos P */
+                             (float)ct_read_le(82u,2u) * k,   /* Pos I */
+                             (float)ct_read_le(80u,2u) * k);  /* Pos D */
+      }
+
+      /* 电压限值(32/34) 同步给 ctrl, 用于 Hardware Error 的过压/欠压判断 */
+      if((addr <= 35u && end > 32u) || (addr <= 39u && end > 34u))
+      {
+          ctrl_set_volt_limits((uint16_t)ct_read_le(34u, 2u),
+                               (uint16_t)ct_read_le(32u, 2u));
+      }
+
+      if(addr <= 39u && end > 38u)
+      {
+          int32_t v = ct_read_le(38u, 2u);
+          int32_t cv = v;
+          if(cv < 0)    { cv = 0; }
+          if(cv > 2500) { cv = 2500; }
+          if(cv != v)   /* 超范围: 把钳制后的值写回覆盖区, 让回读与实际一致 */
+          {
+              s_ct_ovr[38] = (uint8_t)((uint16_t)cv & 0xFFu);
+              s_ct_ovr[39] = (uint8_t)((uint16_t)cv >> 8);
+              ct_mark(38u); ct_mark(39u);
+          }
+          /* 模式 5 用 Goal Current 作限幅, 其他模式直接用它;
+           * 顺带它也是切模式时复位 Goal Current 的基准值。 */
+          if(s_op_mode != 5u && s_op_mode != 0u)
+          {
+              ctrl_vel_set_imax((uint16_t)cv);
+          }
+      }
+      if(addr <= 31u && end > 31u)
+      {
+          int32_t v = ct_read_le(31u, 1u);
+          if(v < 0)   { v = 0; }
+          if(v > 100) { v = 100; }
+          ctrl_set_temp_limit((uint16_t)(v * 10));   /* 内部单位 0.1C */
+      }
+
+      if(addr <= 119u && end > 116u)
+      {
+          int32_t v = ct_read_le(116u, 4u);
+
+          /* 单圈模式(3): 目标钳在 Min/Max Position Limit 之间 —— XL330 行为。
+           * 控制表里 Max Position Limit(48) 默认 4095, Min Position Limit(52) 默认 0,
+           * 范围都是 0~4095。原来这两个寄存器只有默认值、没有任何地方使用,
+           * 所以任何目标都被原样接受, 与真机不一致。
+           * 扩展模式(4) 是线性多圈, 不受这两个限位约束。 */
+          if(s_op_mode == 3u)
+          {
+              int32_t lo = ct_read_le(52u, 4u);
+              int32_t hi = ct_read_le(48u, 4u);
+              if(lo < 0)    { lo = 0; }
+              if(lo > 4095) { lo = 4095; }
+              if(hi < 0)    { hi = 0; }
+              if(hi > 4095) { hi = 4095; }
+              if(lo > hi)   { int32_t t = lo; lo = hi; hi = t; }
+              if(v < lo)    { v = lo; }
+              if(v > hi)    { v = hi; }
+          }
+
+          /* 不折最短路径 —— 与真实 Dynamixel 一致: 直接用原始误差。 */
+          /* 【用"原始差值"换算连续编码器目标】
+           * 主机给的 Goal Position 在【报告坐标】里(含 homing 偏置、单圈回绕)。
+           * 若直接算 v = goal + homing, 有两种情况会断掉连续性:
+           *   - homing 很大: 90->180 得 4090->4180, 跨 4096 边界;
+           *   - homing 为负: homing=-3000 时 goal=90 得 -2910, 与当前连续
+           *     位置差上万, 电机会转很久(实测走出 -5012 counts)。
+           * 正确做法: 差值在【报告坐标】里求(原始差值, 不折最短路径),
+           * 再叠加到当前连续编码器位置:
+           *   enc_goal = enc_cur + (goal_报告 - 当前报告)
+           * 不设 homing 时与原来完全等价(100->4000 仍是正向 3900);
+           * 设了 homing 时差值自动正确(90->180 就是 +90)。
+           * Present Position 的显示仍在 dxl_position_now() 里按模式回绕。 */
+          {
+              int32_t cur_rep  = dxl_position_now();      /* 当前报告坐标 */
+              int32_t delta    = v - cur_rep;             /* 原始差值, 不折 */
+              int32_t enc_goal = enc_continuous() + delta;
+              float   deg      = (float)enc_goal * 360.0f / 4096.0f;
+              if(ctrl_pos_prof_vel() > 0.0f) { ctrl_pos_goto(deg); }
+              else                           { ctrl_pos_set_ref(deg); }
+          }
+          /* Drive Mode bit3 = Torque On by Goal Update:
+           * 置位时, 写 Goal Position 会自动上力矩(不管 Torque Enable 当前值)。
+           * 主机可以先写目标再靠这一位自动上电, 省一次写入。 */
+          if((s_drive_mode & 0x08u) != 0u && !ctrl_enabled())
+          {
+              ctrl_set_enable(1u);
+          }
+      }
+}
+
+/* ---------------- 写入控制表 ----------------
+ * 返回官方错误码(0 = 成功):
+ *   未定义地址           -> 0x04 DATA_RANGE
+ *   只读寄存器           -> 0x07 ACCESS
+ *   EEPROM 且 Torque 开  -> 0x07 ACCESS (ROM Lock)
+ *   超出寄存器范围       -> 0x06 DATA_LIMIT
+ * 只做字节级写入; 多字节寄存器(如 Goal Position)由主机按宽度一次写完,
+ * 每个字节各自落到 s_ct_ovr[], 读回来就是完整值。
+ */
+static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
+{
+    /* 官方 Secondary ID 语义: 副 ID 只能修改 RAM 区, 不能修改 EEPROM。 */
+    if((s_req_secondary != 0u) && (addr < 64u))
+    {
+        return DXL_ERR_ACCESS;
+    }
+
+    /* 手册: Bus Watchdog 超时后, Goal 值(100/102/104/116) 变为只读,
+     * 写入返回 Data Range Error。写 Bus Watchdog(98)=0 可清除该状态。 */
+    if(g_wd_tripped != 0u)
+    {
+        if((addr >= 100u && addr <= 103u) ||   /* Goal PWM / Goal Current */
+           (addr >= 104u && addr <= 107u) ||   /* Goal Velocity */
+           (addr >= 116u && addr <= 119u))     /* Goal Position */
+        {
+            return DXL_ERR_DATA_RANGE;
+        }
+    }
+    /* ---- Indirect Data(224~251) 写转发 ----
+     * 写到 Indirect Data N 等于写到 Indirect Address N 指向的地址。
+     * 目标为 224~251 时直接写对应 Indirect Data 的 RAM 字节，
+     * 支持官方默认自映射(Indirect Data 区可当普通 RAM)。
+     * 其余合法性(是否可写/ROM Lock)由转发后的那次调用自己判断。 */
+    if(addr >= 224u && addr <= 251u)
+    {
+        uint16_t tgt = (uint16_t)(ct_read_le((uint16_t)(168u + 2u * (addr - 224u)), 2u) & 0xFFFFu);
+        if(tgt >= 224u && tgt <= 251u)
+        {
+            s_ct_ovr[tgt] = val;
+            ct_mark(tgt);
+            return 0u;
+        }
+        if(tgt < 64u || tgt > 251u) { return DXL_ERR_DATA_RANGE; }
+        {
+            uint8_t e = dxl_table_set(tgt, val);
+            if(e == 0u) { dxl_apply_goals(tgt, 1u); }
+            return e;
+        }
+    }
+    if(addr >= 256u || (ct_attr[addr] & 1u) == 0u) { return DXL_ERR_DATA_RANGE; }
+    if((ct_attr[addr] & 2u) == 0u)                 { return DXL_ERR_ACCESS; }
+
+    /* EEPROM 区(0~63): Torque Enable=1 时锁定 */
+    if(addr < 64u)
+    {
+        uint8_t te = 0u;
+        (void)dxl_table_get(DXL_ADDR_TORQUE_ENABLE, &te);
+        if(te != 0u) { return DXL_ERR_ACCESS; }
+    }
+
+    /* Indirect Address 1..28 的目标只能是 RAM 区 64~251。
+     * 16 位值高字节恒为 0，低字节范围 64~251。 */
+    if(addr >= 168u && addr <= 223u)
+    {
+        if((addr & 1u) == 0u)
+        {
+            if(val < 64u || val > 251u) { return DXL_ERR_DATA_LIMIT; }
+        }
+        else
+        {
+            if(val != 0u) { return DXL_ERR_DATA_LIMIT; }
+        }
+    }
+
+    /* 单字节寄存器的范围检查 */
+    switch(addr)
+    {
+        case DXL_ADDR_ID:            if(val > 252u)            { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_BAUD_RATE:     if(val > 6u)              { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_RETURN_DELAY:  if(val > 254u)            { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_DRIVE_MODE:    if(val > 13u)             { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_OP_MODE:       if(val > 16u)             { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_PROTOCOL_TYPE: if(val < 2u || val > 22u) { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_TEMP_LIMIT:    if(val > 100u)            { return DXL_ERR_DATA_LIMIT; } break;
+        /* Max/Min Voltage Limit 是 16 位寄存器(范围 30~150，即高字节恒为 0)。
+         * 不能像单字节寄存器那样对高字节也要求 30~150：写完整两字节时
+         * 高字节是 0，会被误判为 DATA_LIMIT。只检查低字节范围、高字节必须为 0。 */
+        case 32u: case 34u:          /* Max/Min Voltage Limit 低字节: 30~150 */
+                                     if(val < 30u || val > 150u) { return DXL_ERR_DATA_LIMIT; } break;
+        case 33u: case 35u:          /* Max/Min Voltage Limit 高字节: 恒为 0 */
+                                     if(val != 0u) { return DXL_ERR_DATA_LIMIT; } break;
+        case 36u: case 37u:          /* PWM Limit: 0~885 */
+                                     break;
+        /* Secondary ID(12): 0~252 启用, 253~255 关闭; 允许写任意字节。 */
+        case 64u: case 65u:                                    /* Torque Enable / LED */
+                                     if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
+        case 68u: /* Status Return Level */
+                                     if(val > 2u)              { return DXL_ERR_DATA_LIMIT; } break;
+        default: break;
+    }
+
+    s_ct_ovr[addr] = val;
+    ct_mark(addr);
+
+    /* 【关键】EEPROM 区(地址 0~63)变了就要落盘, 不能只认 ID/Baud/RDT/
+     * OpMode/DriveMode 这五个 —— Current Limit(38)、PWM Limit(36)、
+     * 电压限值(32/34)、Temperature Limit(31)、Velocity Limit(44)、
+     * 位置限值(48/52) 全都在这块区域里, 以前改了只存在 RAM,
+     * 掉电就回默认值(用户实测反馈)。这里按地址统一判断。 */
+    if(addr < 64u)
+    {
+        s_cfg_dirty    = 1u;
+        s_cfg_dirty_ms = DXL_WD_NOW_MS();   /* 记下最后一次改动时刻 */
+    }
+
+    /* ---- 副作用 ---- */
+    switch(addr)
+    {
+        case DXL_ADDR_RETURN_DELAY:
+            s_rdt_next    = (uint16_t)((uint16_t)val * 2u);
+            s_rdt_pending = 1u;      /* 应答发完再生效 */
+            s_cfg_dirty = 1u;
+            break;
+
+        case DXL_ADDR_ID:
+            s_id = val;
+            s_cfg_dirty = 1u;
+            break;
+
+        case DXL_ADDR_BAUD_RATE:
+            s_baud = val;
+            s_baud_pending = (uint8_t)(val + 1u);   /* 应答发完再切 */
+            s_cfg_dirty = 1u;
+            break;
+
+        case DXL_ADDR_TORQUE_ENABLE:
+            /* 手册: 在 Position Control Mode 下使能扭矩时, Present Position
+             * 会重置为一圈内的绝对值 -> 内部把连续位置重基准到 th14。 */
+            if(val != 0u && s_op_mode == 3u) { dxl_rebase_keep_ref(); }
+            ctrl_set_enable(val);
+            /* 注意: 这里绝对不能去改 Goal Position(位置目标)。
+             * 主机常见操作是"先设目标, 再使能", 如果在使能时把目标对齐到
+             * 当前位置, 就会把用户刚设的目标冲掉 -> 表现成"设了目标不动"。
+             * "上电时目标 = 当前位置" 的对齐放在 dxl_init() 里做一次即可。 */
+            break;
+
+        case DXL_ADDR_OP_MODE:
+        {
+            uint8_t cm = dxl_opmode_to_ctrl(val);
+            if(cm != 0xFFu) { ctrl_set_mode(cm); }
+            s_op_mode = val;
+            s_cfg_dirty = 1u;
+            /* 模式 4(Extended Position) 才是真多圈绝对定位 */
+            /* 手册: 模式 4(Extended Position) 和模式 5(Current-based Position)
+             * 都支持 ±256 圈, 都是多圈模式; 只有模式 3 是单圈(0~360)。
+             * 以前只对模式 4 置多圈标志, 模式 5 被当成单圈 —— 位置反馈
+             * 用 th14(0~360 折回), 多圈目标会一直打转。 */
+            {
+                /* 多圈(4/5)用线性坐标; 单圈(3)也用连续反馈, 只是显示回绕 */
+                uint8_t multi = (val == 4u || val == 5u) ? 1u : 0u;
+                ctrl_pos_set_multiturn(multi);
+                g_dxl_ext_pos = dxl_is_position_mode(val);
+                if(val == 3u) { dxl_rebase_keep_ref(); }   /* 切到位置模式: 重基准 */
+            }
+            dxl_reset_goal_limits();
+            break;
+        }
+
+        case DXL_ADDR_DRIVE_MODE:
+            /* bit0 = 方向反转; 其余位(Profile 相关)暂未实现, 原样保存 */
+            g_drive_dir   = (uint8_t)(val & 1u);        /* bit0 方向 */
+            s_drive_mode  = val;
+            s_cfg_dirty   = 1u;
+            break;
+
+
+        case 62u:                    /* PWM Slope: 输出斜坡, 单位 1.977 mV/ms */
+            ctrl_set_pwm_slope(val);
+            break;
+
+        case 24u:                    /* Moving Threshold: 同时作为死区的转速门限 */
+        {
+            /* 单位 0.229 rpm -> rpm。和 Moving(122) 共用同一个门限:
+             * "低于这个速度就算停下来了", 语义统一。 */
+            int32_t th = (int32_t)(((float)ct_read_le(24u, 4u)) * 0.229f + 0.5f);
+            if(th < 1) { th = 1; }
+            ctrl_pos_set_vgate((int16_t)th);
+            break;
+        }
+
+        case 12u:                    /* Secondary ID: 让本机同时响应第二个 ID */
+            s_secondary_id = val;
+            s_cfg_dirty    = 1u;
+            break;
+
+        case 60u:                    /* Startup Configuration: 上电是否自动使能 */
+            s_startup_cfg = val;
+            s_cfg_dirty   = 1u;
+            break;
+
+        case DXL_ADDR_CURRENT_LIMIT:      /* 38, 2 字节: 由调用方保证两字节都写完 */
+        case DXL_ADDR_TEMP_LIMIT:         /* 31, 1 字节 */
+            break;
+
+        case DXL_ADDR_BUS_WATCHDOG:  /* 98, 1 字节: 0 关闭, 1~127 = n x 20ms */
+            if(val > 127u) { return DXL_ERR_DATA_LIMIT; }
+            s_wd_val     = val;
+            s_wd_last_ms = DXL_WD_NOW_MS();
+            s_ct_ovr[98] = val;           /* 覆盖值同步: 0 清除错误, 1~127 重新启用 */
+            ct_mark(98u);
+            break;
+
+        case DXL_ADDR_SHUTDOWN:      /* 63: 哪些错误才停机 */
+            ctrl_set_shutdown(val);
+            break;
+
+        case DXL_ADDR_LED:
+            /* 真正驱动 PA8 心跳灯, 让 Wizard 里点 LED 能看见反应 */
+            led_set(val);
+            break;
+
+        default:
+            break;
+    }
+    return 0u;
+}
+
+/* ---------------- 主循环轮询 ---------------- */
+/* 主循环调用: 把排队的应答发出去(不在中断里做) */
+void dxl_tx_poll(void)
+{
+    /* 一轮里把所有"延时已到"的应答全部发完, 不能只发一个。
+     *
+     * 之前是每次主循环只发一个应答, 而 bus_send_slave_reply() 是阻塞发送
+     * (一个 159 字节的整块读应答在 4Mbps 下要约 370us)。主站连发 N 个读时,
+     * 应答要 N 轮主循环才排完 -> 总延迟 ≈ N x 370us, 请求越多延迟越大。
+     * 这正是"点得越多、指针越迟"的原因。
+     */
+    uint8_t guard = 0u;
+
+    while(s_txq_cnt > 0u && guard < DXL_TXQ_N)
+    {
+        uint8_t slot = s_txq_head;
+        guard++;
+
+        /* 非阻塞 Return Delay: 用寄存器 9 的值(值 x 2us), 到点才发 */
+        if((uint16_t)(dxl_now_us() - s_txq_ts[slot]) < s_rdt_us) { break; }
+
+        bus_send_slave_reply(s_txq[slot], s_txq_len[slot]);
+        s_tx_sent++;
+        s_txq_head = (uint8_t)((s_txq_head + 1u) % DXL_TXQ_N);
+        s_txq_cnt--;
+        s_hdr  = 0u;
+        s_rxlen = 0u;
+    }
+
+    /* 应答已发完, 现在才应用 Return Delay / 切波特率 */
+    if(s_rdt_pending != 0u && s_txq_cnt == 0u)
+    {
+        s_rdt_us      = s_rdt_next;
+        s_rdt_pending = 0u;
+    }
+    if(s_baud_pending != 0u && s_txq_cnt == 0u)
+    {
+        uint32_t baud = dxl_baud_from_index((uint8_t)(s_baud_pending - 1u));
+        s_baud_pending = 0u;
+        if(baud != 0u) { bus_set_baud(baud); }
+    }
+}
+
+/* ISR 专用: 在 IDLE 中断里排空 */
+void dxl_idle_drain(void)
+{
+    uint8_t c;
+    while(bus_drain_byte(&c))
+    {
+        dxl_rx_byte(c);
+    }
+}
+
+/* 主循环专用: 直接排空(不关 IDLE, 实测关 IDLE 反而更差) */
+void dxl_poll(void)
+{
+    /* 整个"排空 DMA + 消费接收队列"必须是一个临界区。
+     *
+     * 原来的做法: bus_drain_dxl() 排完 DMA 就立刻重新打开 IDLE 中断,
+     * 之后主循环还在消费 s_rxq 队列, 而 ISR 可以在此时并发入队 ->
+     * s_rxq_head / s_rxq_cnt 被并发修改, 可能算出错误的 slot 或读到
+     * 半写入的帧。实测后果是偶发发出 LEN=235 的畸形应答, 主站直接丢弃
+     * 该帧(表现成"R 指示灯不亮"、"点了没反应")。
+     *
+     * 这里改成: 关 IDLE 中断 -> 排空 DMA -> 处理完队列 -> 再开中断。
+     * DMA 本身不受影响, 这段时间收到的字节仍在环形缓冲里, 下次再处理。
+     */
+    bus_idle_irq(0u);
+
+    bus_drain_dxl_nolock();
+
+    {
+        uint8_t guard = 0u;
+        while(s_rxq_cnt > 0u && guard < DXL_RXQ_N)
+        {
+            uint8_t  slot = s_rxq_head;
+            uint16_t flen = s_rxq_len[slot];
+            guard++;
+            s_rxq_head = (uint8_t)((s_rxq_head + 1u) % DXL_RXQ_N);
+            s_rxq_cnt--;
+            dxl_handle(s_rxq[slot], flen);
+        }
+    }
+
+    bus_idle_irq(1u);
+}
+
+/* ==================== 配置落盘实现 ==================== */
+
+/* FNV-1a, 覆盖 magic 到 rsvd 共 12 字节 */
+static uint32_t dxl_cfg_crc(const dxl_cfg_t *c)
+{
+    uint32_t h = 0x811C9DC5u;
+    const uint8_t *p = (const uint8_t *)c;
+    uint16_t i;
+    /* 【重要】只覆盖 magic(4) + ct[64], 必须跳过 crc 字段本身。
+     * 结构体布局是 magic(4) crc(4) ct[64], 所以:
+     *   p[0..3]  = magic
+     *   p[4..7]  = crc   <- 不能算进去, 否则保存时用的是旧 crc,
+     *                      加载时算出不同值, 校验永远失败, 配置读不回来
+     *   p[8..71] = ct[64]
+     * 以前写成 "从头算 4+64=68 字节", 实际覆盖的是 magic+crc+ct[0..59],
+     * 漏了 ct[60..63] 又多算了 crc —— 这就是"存了但加载不生效"的根因。 */
+    for(i = 0; i < 4u; i++)
+    {
+        h ^= (uint32_t)p[i];
+        h *= 16777619u;
+    }
+    for(i = 0; i < DXL_EEPROM_LEN; i++)
+    {
+        h ^= (uint32_t)p[8u + i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* 擦除扇区 -> 写 4 个 32 位字。
+ * 只有 Torque Enable=0 时才会被标脏(ROM Lock), 所以电机一定没通电。 */
+#define DXL_CFG_WORDS   (sizeof(dxl_cfg_t) / 4u)     /* 18 */
+
+static uint8_t dxl_cfg_save(void)
+{
+    const uint32_t *w   = (const uint32_t *)&s_cfg;
+    const uint32_t *old = (const uint32_t *)DXL_CFG_ADDR;
+    uint32_t i;
+    uint8_t  b;
+
+    /* 1) 把整个 EEPROM 区(地址 0~63)的当前生效值整体导出。
+     *    不逐字段维护 —— 以后加寄存器不用改这里, 也不会漏。 */
+    for(i = 0; i < DXL_EEPROM_LEN; i++)
+    {
+        b = 0u;
+        (void)dxl_table_get((uint16_t)i, &b);
+        s_cfg.ct[i] = b;
+    }
+    s_cfg.magic = DXL_CFG_MAGIC;
+    s_cfg.crc   = dxl_cfg_crc(&s_cfg);
+
+    /* 2) 与 Flash 里已有的比对, 完全一样就不写 —— 省擦写寿命。
+     *    CH32V203 Flash 擦写寿命约 1 万次, 主机重复写同值不能每次都擦。 */
+    if(memcmp((const void *)w, (const void *)old, sizeof(dxl_cfg_t)) == 0)
+    {
+        s_cfg_dirty = 0u;
+        s_cfg_retry = 0u;
+        return 1u;
+    }
+
+    /* 3) 擦除 + 写入。任一步失败都保留 dirty, 下次主循环重试。 */
+    FLASH_Unlock();
+    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);   /* SDK 示例要求 */
+    if(FLASH_ErasePage(DXL_CFG_ADDR) != FLASH_COMPLETE)
+    {
+        FLASH_Lock();
+        if(++s_cfg_retry >= DXL_CFG_RETRY_MAX) { s_cfg_dirty = 0u; s_cfg_retry = 0u; }
+        return 0u;
+    }
+    for(i = 0; i < DXL_CFG_WORDS; i++)
+    {
+        if(FLASH_ProgramWord(DXL_CFG_ADDR + i * 4u, w[i]) != FLASH_COMPLETE)
+        {
+            FLASH_Lock();
+            if(++s_cfg_retry >= DXL_CFG_RETRY_MAX) { s_cfg_dirty = 0u; s_cfg_retry = 0u; }
+            return 0u;
+        }
+    }
+    FLASH_Lock();
+
+    /* 写后回读校验: 逐字比对, 不信"函数返回成功"。
+     * 【重要】必须用 volatile 指针重新读 —— old 是 const uint32_t*,
+     * 编译器会认为它不会变而沿用 memcmp 时缓存的值, 导致校验永远失败。 */
+    for(i = 0; i < DXL_CFG_WORDS; i++)
+    {
+        volatile const uint32_t *chk = (volatile const uint32_t *)(DXL_CFG_ADDR + i * 4u);
+        if(*chk != w[i])
+        {
+            if(++s_cfg_retry >= DXL_CFG_RETRY_MAX) { s_cfg_dirty = 0u; s_cfg_retry = 0u; }
+            return 0u;
+        }
+    }
+
+    s_cfg_dirty = 0u;
+    s_cfg_retry = 0u;
+    return 1u;
+}
+
+/* 上电加载: 魔数 + 校验都对才应用, 否则保持默认值 */
+static void dxl_cfg_load(void)
+{
+    const dxl_cfg_t *c = (const dxl_cfg_t *)DXL_CFG_ADDR;
+    uint32_t i;
+    uint8_t  b;
+    uint8_t  cm;
+    uint32_t baud;
+
+    /* 把整个 EEPROM 区(地址 0~63)恢复到覆盖表 —— 只恢复可写地址,
+     * 型号/固件版本这类只读项由固件自己提供, 不接受 Flash 里的值。 */
+    if(c->magic == DXL_CFG_MAGIC && c->crc == dxl_cfg_crc(c))
+    {
+        for(i = 0; i < DXL_EEPROM_LEN; i++)
+        {
+            if(ct_attr[i] & 1u)
+            {
+                s_ct_ovr[i] = c->ct[i];
+                ct_mark((uint16_t)i);
+            }
+        }
+    }
+    s_cfg_dirty = 0u;
+
+    /* ---- 下面把控制表里的值应用到硬件/控制层 ---- */
+    b = 0u;
+    (void)dxl_table_get(DXL_ADDR_ID, &b);            s_id = b;
+    b = 0u;
+    (void)dxl_table_get(DXL_ADDR_BAUD_RATE, &b);     s_baud = b;
+    b = 0u;
+    (void)dxl_table_get(DXL_ADDR_RETURN_DELAY, &b);
+    s_rdt_us      = (uint16_t)((uint16_t)b * 2u);
+    s_rdt_next    = s_rdt_us;
+    s_rdt_pending = 0u;
+
+    b = 0u;
+    (void)dxl_table_get(10u, &b);                    g_drive_dir = (uint8_t)(b & 1u);
+
+    b = 3u;
+    (void)dxl_table_get(DXL_ADDR_OP_MODE, &b);
+    s_op_mode = b;
+    cm = dxl_opmode_to_ctrl(b);
+    if(cm != 0xFFu) { ctrl_set_mode(cm); }
+    {
+        uint8_t multi = (b == 4u || b == 5u) ? 1u : 0u;
+        g_dxl_ext_pos = dxl_is_position_mode(b);   /* 3/4/5 都用连续反馈 */
+        ctrl_pos_set_multiturn(multi);
+    }
+
+    /* 把限值与 Shutdown 掩码同步给 ctrl */
+    ctrl_set_shutdown((uint8_t)ct_read_le(63u, 1u));
+    ctrl_set_temp_limit((uint16_t)(ct_read_le(31u, 1u) * 10u));
+    ctrl_set_volt_limits((uint16_t)ct_read_le(34u, 2u),
+                         (uint16_t)ct_read_le(32u, 2u));
+
+    baud = dxl_baud_from_index(s_baud);
+    if(baud != 0u) { bus_set_baud(baud); }
+
+    /* 【必须从 EEPROM 恢复, 否则掉电即丢】
+     * 这两个变量只在写寄存器时赋值(见 dxl_table_set 的 case 12/60),
+     * 之前回退配置代码时漏掉了这里的加载 —— 表现:
+     *   - Startup Configuration(60) 设了上电自动使能, 重启却不生效;
+     *   - Secondary ID(12) 设了第二个 ID, 重启后只有主 ID 应答。 */
+    s_secondary_id = (uint8_t)ct_read_le(12u, 1u);
+    s_startup_cfg  = (uint8_t)ct_read_le(60u, 1u);
+}
+
+
+/* Factory Reset 成功后，重启前在备份寄存器写标记；下次启动 main() 闪灯 4 次。 */
+static void dxl_set_factory_reset_blink_flag(void)
+{
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR | RCC_APB1Periph_BKP, ENABLE);
+    PWR_BackupAccessCmd(ENABLE);
+    BKP_WriteBackupRegister(BKP_DR1, DXL_FRESET_BLINK_MAGIC1);
+    BKP_WriteBackupRegister(BKP_DR2, DXL_FRESET_BLINK_MAGIC2);
+}
+
+/* 主循环调用: 有脏数据就落盘 */
+void dxl_cfg_poll(void)
+{
+    /* REBOOT(0x08): 等 TX 队列排空(状态包已发出)后真正复位 MCU。
+     * 不能在指令处理函数里直接复位 —— 那样状态包会发不出去。 */
+    if(s_reboot_req != 0u)
+    {
+        if(s_txq_cnt == 0u) { s_reboot_req = 0u; NVIC_SystemReset(); }
+        return;
+    }
+
+    if(s_cfg_dirty != 0u)
+    {
+        /* 去抖: 距最后一次改动不足 SETTLE_MS 就先别擦 —— 主机可能还在连着写。
+         * 正常写入路径不在这里, 所以不会拖慢任何应答。 */
+        if((uint16_t)(DXL_WD_NOW_MS() - s_cfg_dirty_ms) < DXL_CFG_SETTLE_MS) { return; }
+
+        if(dxl_cfg_save() == 0u)
+        {
+            /* 3 次重试都失败: 不要把未落盘的状态当成成功重启 */
+            if(s_cfg_dirty == 0u) { s_factory_reset_req = 0u; }
+            return;
+        }
+    }
+
+    if(s_factory_reset_req != 0u)
+    {
+        s_factory_reset_req = 0u;
+        dxl_set_factory_reset_blink_flag();
+        s_reboot_req = 1u;
+    }
+}
+
+/* 按 Operating Mode 决定"速度环电流限幅"的来源(与 XL330 一致):
+ *   mode 5 (Current-based Position) -> Goal Current(102)
+ *   其他模式(1 速度 / 3 位置 / 4 多圈 / 16 PWM) -> Current Limit(38)
+ * mode 0 (Current Control) 不用这个函数, Goal Current 直接就是电流给定。 */
+static int32_t dxl_eff_cur_limit(void)
+{
+    int32_t v;
+    if(s_op_mode == 5u) { v = ct_read_le(102u, 2u); }   /* Goal Current */
+    else                { v = ct_read_le(38u, 2u); }    /* Current Limit */
+    if(v < 0)    { v = 0; }
+    if(v > 2500) { v = 2500; }
+    return v;
+}
+
+/* 把 Goal Current(102) / Goal PWM(100) 复位到对应的 EEPROM 限值,
+ * 并应用到控制层。切换 Operating Mode 时以及上电时调用。
+ * Dynamixel 的行为: Limit 是"基准值", Goal 是"当前生效值",
+ * 换模式就把 Goal 拉回基准。
+ * 按 XL330 手册: 切模式时只有 Goal PWM/Goal Current 复位到对应 Limit;
+ * Goal Velocity(104) 不复位, 且只在速度模式使用, 不作为位置模式的限速. */
+static void dxl_reset_goal_limits(void)
+{
+    int32_t ilim = ct_read_le(38u, 2u);     /* Current Limit(38) */
+    int32_t plim = ct_read_le(36u, 2u);     /* PWM Limit(36) */
+
+    if(ilim < 0)    { ilim = 0; }
+    if(ilim > 2500) { ilim = 2500; }
+    if(plim < 0)    { plim = 0; }
+    if(plim > 885)  { plim = 885; }
+
+    s_ct_ovr[102] = (uint8_t)((uint16_t)ilim & 0xFFu);
+    s_ct_ovr[103] = (uint8_t)((uint16_t)ilim >> 8);
+    ct_mark(102u); ct_mark(103u);
+
+    s_ct_ovr[100] = (uint8_t)((uint16_t)plim & 0xFFu);
+    s_ct_ovr[101] = (uint8_t)((uint16_t)plim >> 8);
+    ct_mark(100u); ct_mark(101u);
+
+    if(s_op_mode == 0u) { ctrl_set_ref_ma((int16_t)ilim); }
+    else                { ctrl_vel_set_imax((uint16_t)dxl_eff_cur_limit()); }
+    ctrl_set_limit((uint16_t)((plim * 1000) / 885));   /* 885 -> 1000permil */
+    /* 【必须同步 PWM 模式的输出状态】
+     * PWM 模式改成"状态驱动"后, s_goal_duty 只在写 Goal PWM(100) 时更新。
+     * 开机/切模式时这里是直接写覆盖表的, 不调 ctrl_set_duty() 的话
+     * s_goal_duty 会停在 0 —— 表现: 保存成 PWM 模式后重启, Op Mode 读回
+     * 16、Goal PWM 读回 885, 但使能后 Present PWM = 0 完全没输出。 */
+    ctrl_set_duty((int16_t)((plim * 1000) / 885));
+
+    /* Velocity Limit(44): 单位 0.229 rpm, 作为位置环输出速度的上限。
+     * 它同样是 EEPROM 基准, 换模式时生效。转换成 rpm:
+     *   rpm = value * 0.229 */
+    {
+        int32_t vlim = ct_read_le(44u, 4u);
+        int32_t rpm;
+        if(vlim < 0)    { vlim = 0; }
+        if(vlim > 2047) { vlim = 2047; }
+        rpm = (vlim * 229) / 1000;                 /* 0.229 rpm/单位 */
+        if(rpm < 1) { rpm = 1; }
+        ctrl_pos_set_vmax((uint16_t)rpm);
+    }
+
+    /* ================= 手册要求: 切模式时还要重置下面三项 ================= */
+    /* ① 轨迹规划器 + Profile 值重置为 0
+     *    手册: "The Profile Velocity(112), Profile Acceleration(108): Reset to '0'"
+     *    我们的语义: Profile Velocity = 0 表示【不做插值、目标直接生效】,
+     *    与 XL330 默认值(108=0, 112=0)一致, 也就是默认关闭轨迹规划。 */
+    traj_cancel();                       /* 停掉可能在跑的轨迹 */
+    {
+        uint8_t k;
+        for(k = 0u; k < 4u; k++)
+        {
+            s_ct_ovr[108u + k] = 0u;     /* Profile Acceleration = 0 */
+            s_ct_ovr[112u + k] = 0u;     /* Profile Velocity = 0 */
+            ct_mark((uint16_t)(108u + k));
+            ct_mark((uint16_t)(112u + k));
+        }
+    }
+    ctrl_pos_prof(0.0f, 0.0f);           /* 同步到控制层 */
+
+    /* ② Gains 恢复默认(方案1: 所有模式用同一组, 与上电默认一致)
+     *    手册: "Gains, such as Velocity PI(76,78); Position PID(80,82,84);
+     *           Feedforward(88,90), will be reset fitting to a selected mode."
+     *    表内单位 = 内部增益 x 100:
+     *      76 Vel I 600 -> 6.00    78 Vel P 3000 -> 30.00
+     *      80 Pos D  50 -> 0.50    82 Pos I  200 -> 2.00    84 Pos P  800 ->  8.00
+     *      88 FF2nd 0             90 FF1st 0 */
+    {
+        static const uint16_t gdef[7][2] = {
+            {76u,  600u}, {78u, 3000u}, {80u,   50u}, {82u,  200u},
+            {84u,  800u}, {88u,    0u}, {90u,    0u}
+        };
+        uint8_t i;
+        for(i = 0u; i < 7u; i++)
+        {
+            uint16_t a = gdef[i][0];
+            uint16_t v = gdef[i][1];
+            s_ct_ovr[a]      = (uint8_t)(v & 0xFFu);
+            s_ct_ovr[a + 1u] = (uint8_t)(v >> 8);
+            ct_mark(a);
+            ct_mark((uint16_t)(a + 1u));
+        }
+    }
+    ctrl_vel_set_gains(30.0f, 6.0f);                    /* Vel P, Vel I */
+    ctrl_pos_set_gains(8.0f, 2.0f, 0.5f);               /* Pos P, Pos I, Pos D */
+    ctrl_pos_set_ff(0.0f, 0.0f);                        /* FF1st, FF2nd */
+
+    /* Goal Velocity(104) 在切模式时不会被复位；重新应用一次，保证
+     * 切回速度模式或限值变化后，速度环使用的是按 Velocity Limit 钳位后的值。 */
+    dxl_apply_goal_velocity();
+}
+
+/* ---- P3: Bus Watchdog 轮询, 主循环调用 ----
+ * 超过 Bus Watchdog(98) x 20ms 没收到有效指令 -> 关扭矩。 */
+void dxl_wd_poll(void)
+{
+    uint8_t  v = s_wd_val;
+    uint16_t now;
+
+    if(v == 0u) { g_wd_tripped = 0u; return; }
+
+    /* 手册: 仅在 Torque Enable = 1 时监控通信间隔 */
+    if(!ctrl_enabled()) { s_wd_last_ms = DXL_WD_NOW_MS(); return; }
+
+    now = DXL_WD_NOW_MS();
+    if((uint16_t)(now - s_wd_last_ms) > (uint16_t)((uint32_t)v * 20u))
+    {
+        if(g_wd_tripped == 0u)
+        {
+            g_wd_tripped   = 1u;
+            /* 手册: 超时后 Bus Watchdog(98) 本身变成 -1 (Error Status),
+             * 而读寄存器时【覆盖表优先】, 所以必须直接改覆盖值,
+             * 只在 case 里特判是读不到的。 */
+            s_ct_ovr[98]   = 0xFFu;
+            ct_mark(98u);
+            ctrl_set_enable(0u);          /* 掉扭矩 */
+        }
+    }
+}
+
+/* 当前生效的波特率(用于 Sync Read 的错峰时隙计算) */
+static uint32_t dxl_baud_now(void)
+{
+    uint32_t b = dxl_baud_from_index(s_baud);
+    return (b != 0u) ? b : 4000000u;
+}
+
+/* 按控制表里 Operating Mode(11) 的当前值, 重新应用到控制层。
+ * 用于 dxl_init(): dxl_cfg_load() 已按 EEPROM 设过模式, 但后面
+ * ctrl_set_mode(CTRL_MODE_POSITION) 会把它覆盖成位置模式 ——
+ * 导致"控制表读回 Op Mode=16(PWM), 行为却像位置模式"。 */
+static void dxl_reapply_opmode(void)
+{
+    uint8_t op = 3u;
+    uint8_t cm;
+    (void)dxl_table_get(DXL_ADDR_OP_MODE, &op);
+    s_op_mode = op;
+    cm = dxl_opmode_to_ctrl(op);
+    if(cm != 0xFFu) { ctrl_set_mode(cm); }
+    {
+        uint8_t multi = (op == 4u || op == 5u) ? 1u : 0u;
+        g_dxl_ext_pos = dxl_is_position_mode(op);
+        ctrl_pos_set_multiturn(multi);
+    }
+}
+
+/* 上电自动使能前, 把非位置模式的目标值全部清 0。
+ * 仅供 dxl_init() 使用 —— 切模式时仍按手册把 Goal 设成 Limit, 两者不冲突。
+ * 涉及: Goal PWM(100) / Goal Current(102) / Goal Velocity(104) */
+static void dxl_safe_startup_goals(void)
+{
+    uint8_t k;
+    uint8_t op = 3u;
+    (void)dxl_table_get(DXL_ADDR_OP_MODE, &op);
+    if(op == 3u || op == 4u || op == 5u) { return; }   /* 位置类模式无需处理 */
+    for(k = 0u; k < 2u; k++)
+    {
+        s_ct_ovr[100u + k] = 0u;  ct_mark((uint16_t)(100u + k));   /* Goal PWM */
+        s_ct_ovr[102u + k] = 0u;  ct_mark((uint16_t)(102u + k));   /* Goal Current */
+    }
+    for(k = 0u; k < 4u; k++)
+    {
+        s_ct_ovr[104u + k] = 0u;  ct_mark((uint16_t)(104u + k));   /* Goal Velocity */
+    }
+    ctrl_set_duty(0);
+    ctrl_vel_set_ref(0.0f);
+    ctrl_set_ref_ma(0);
+}

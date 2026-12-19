@@ -1,0 +1,153 @@
+# MG996PRO 控制表测试计划（Release 固件）
+
+目标：在当前 `release` 固件上，对代码已实现的控制表项和通信功能逐项测试。
+**保护动作类本轮按要求跳过**；保护阈值的寄存器读写仍做基础核对，但不触发停机。
+
+测试脚本：[`ct_test.py`](ct_test.py)
+
+## 1. 环境与前提
+
+- 固件：`release`
+- 设备：ID=1，总线 4 Mbps，CH343 串口（用 `MG996PRO_PORT` 指定，默认 `/dev/ttyUSB0`）
+- 上位机（MG996Pro调试）关闭，不占用串口；Dynamixel Wizard 不连接
+- 电机修复后轴可自由转动；供电在 6~8.5 V 范围内
+- 测试脚本运行前为默认 EEPROM/RAM 状态；结束时执行 `FACTORY_RESET`（自动重启）恢复默认
+
+运行：
+
+```bash
+MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
+```
+
+脚本当前使用 Linux `termios`，不修改固件；发现异常只记录。
+
+## 2. 通用约定
+
+1. 写帧格式：`[addr_lo, addr_hi] + data`；多字节值小端。
+2. 读帧校验：0x55 头、`LEN == 4 + n`、CRC，全部通过才解析。
+3. 有符号寄存器（位置/速度/Goal Position/Goal Velocity 等）按 int32/int16 解析。
+4. 每个运动测试先明确 Torque Enable；写 EEPROM 时 Torque 必须为 0。
+5. EEPROM 写入后 200 ms 启动 Flash 保存；读/写重试窗口需覆盖约 100 ms 的 CPU 停顿。
+6. 运动测试只使用小电流/小角度，避免触发保护；保护动作类单独跳过。
+7. 任一项 FAIL 不中断测试，继续跑完并在末尾汇总。
+8. 测试结束后恢复默认：位置模式、Torque=0、Profile=0、ID=1、4 Mbps。
+
+## 3. 测试分组
+
+| 组 | 内容 | 判据 |
+|---|---|---|
+| A | 识别与协议入口：Model Number/Model Info/Firmware/Protocol、广播 PING、错误 ID | 读值正确；错误 ID 不应答 |
+| B | EEPROM + RAM 默认值（全部实现项） | 与当前固件约定默认值一致 |
+| C | ROM Lock：Torque=1 写 EEPROM | 返回 err=7；RAM 可写 |
+| D | RAM 项逐项写→读→恢复（增益、FF、Profile、Goal 等） | 读回等于写入 |
+| E | 位置模式基本运动 | Goal Position 到位，状态正确 |
+| F | Present 量程：位置/速度/电流/电压/温度/Backup | 在合理范围 |
+| G | Realtime Tick(120) | 1 ms 单位、与墙钟一致 |
+| H | Moving(122) 静止/运动状态 | 静止=0；运动时按阈值置 1 |
+| I | 速度模式（OpMode=1） | Goal Velocity 生效，Present Velocity 有响应 |
+| J | 电流模式（OpMode=0） | Goal Current 生效，Present Current 有响应 |
+| K | PWM 模式（OpMode=16） | Goal PWM 正/负输出正确 |
+| L | REG_WRITE + ACTION + Registered Instruction(69) | 登记时不执行，ACTION 后到位；69 在登记前/后/ACTION 后为 0/1/0 |
+| M | Sync Write/Read、Bulk Write/Read | 写入生效；读取数据与直接读一致 |
+| N | Indirect Address/Data 1..28 | 官方默认 224..251/0、自映射数据区可作 RAM、目标范围 64~251、28 组映射全部成功 |
+| O | EEPROM 持久化 + REBOOT | PWMSlope 写 50 → 重启后仍为 50；Torque RAM 清零 |
+| P | FACTORY_RESET | 0xFF/0x01/0x02 语义；广播+0xFF 不执行；Status 应答；自动重启与启动 LED 4 次闪灯 |
+| Q | Status Return Level(68)=0/1/2 | 0: PING 回；1: PING/READ 回、WRITE 不回；2: 全回 |
+| R | Bus Watchdog(98) | 超时后 Torque 掉电、Goal 写入返回 DATA_RANGE，写 0 清除 |
+| T | 常规可写 EEPROM 项逐项写→读→恢复（ID/Baud/Secondary/Startup/OpMode 由 S/U 单独测；含保护阈值寄存器，不触发保护） | 读回等于写入；不触发保护 |
+| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3、LED、StartupConfig | 各项实际行为符合代码语义 |
+| S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
+| Z | 最终清理 | FACTORY_RESET 自动重启后 ID/模式/扭矩/默认值正确 |
+| V | 保护动作类 | **本轮跳过**（见第 5 节） |
+
+## 4. 控制表逐项覆盖
+
+> 只有固件 `dxl.c` 实际实现的标准控制表项列入；自定义诊断地址（160~167）不属于 XL330 控制表，不列入覆盖项（U8 使用 166~167 的原始编码器角度验证方向）。
+
+| 地址 | 名称 | 测试组 | 说明 |
+|---:|---|---|---|
+| 0 | Model Number | A/B | 1200 |
+| 2 | Model Information | A | 996 (项目标识) |
+| 6 | Firmware Version | A | 1 |
+| 7 | ID | B/S | 改为 2 后旧 ID 不应答，再恢复 1 |
+| 8 | Baud Rate | B/S | 3(1 Mbps) 与 6(4 Mbps) 实际切换并恢复 |
+| 9 | Return Delay Time | B/T | 寄存器读写；响应时延未单独计时 |
+| 10 | Drive Mode | B/T/U | bit0: 0/1 相同显示目标 +512 时原始编码器位移方向相反；bit3 自动使能实测 |
+| 11 | Operating Mode | B/E/I/J/K/U | 0/1/3/4/5/16 六种模式均测 |
+| 12 | Secondary ID | B/S | 0~252 启用，253~255 关闭；副 ID 不回状态包；副 ID 不能写 EEPROM；主 ID 优先 |
+| 13 | Protocol Type | A/T | 仅 Protocol 2.0；写入值读写通过 |
+| 20 | Homing Offset | B/T/U | 偏差写入后 PresentPosition 偏移；恢复 |
+| 24 | Moving Threshold | B/T/U | 13 与 1023 两档对 Moving 的影响 |
+| 31 | Temperature Limit | B/T | 仅寄存器读写；保护动作跳过 |
+| 32/33 | Max Voltage Limit | B/T | 2 字节写 86 读回、恢复 85；写入正常 |
+| 34/35 | Min Voltage Limit | B/T | 2 字节写 61 读回、恢复 60；写入正常 |
+| 36/37 | PWM Limit | B/T | 仅寄存器读写；保护动作跳过 |
+| 38/39 | Current Limit | B/T | 仅寄存器读写；保护动作跳过 |
+| 44–47 | Velocity Limit | B/T/U | 位置环速度上限（U6）；速度模式 Goal Velocity 有效值钳位（U7） |
+| 48–51 | Max Position Limit | B/T/U | 单圈目标高于上限被钳位 |
+| 52–55 | Min Position Limit | B/T/U | 单圈目标低于下限被钳位 |
+| 60 | Startup Configuration | B/U | 置 1 重启后自动使能；再清 0 |
+| 62 | PWM Slope | B/T/O | 写入/持久化；斜坡对输出的影响未通过控制表观测 |
+| 63 | Shutdown | B/T | 仅寄存器读写；掩码停机动作跳过 |
+| 64 | Torque Enable | B/E/F/Q/R/U | 使能、关闭、写 Goal 自动使能 |
+| 65 | LED | B/U | 写 1/0 读回正确 |
+| 68 | Status Return Level | B/Q | 0/1/2 三种语义 |
+| 69 | Registered Instruction | B/L | 登记前 0，REG_WRITE 后 1，ACTION 后 0 |
+| 70 | Hardware Error Status | B | 仅默认只读；保护触发/Alert 跳过 |
+| 76/77 | Velocity I Gain | B/D | 写 700 读回，恢复 600 |
+| 78/79 | Velocity P Gain | B/D | 写 3100 读回，恢复 3000 |
+| 80/81 | Position D Gain | B/D | 写 60 读回，恢复 50 |
+| 82/83 | Position I Gain | B/D | 写 210 读回，恢复 200 |
+| 84/85 | Position P Gain | B/D | 写 810 读回，恢复 800 |
+| 88/89 | Feedforward 2nd | B/D | 写 10 读回，恢复 0 |
+| 90/91 | Feedforward 1st | B/D | 写 20 读回，恢复 0 |
+| 98 | Bus Watchdog | B/R | 超时停扭矩、写 0 清除 |
+| 100/101 | Goal PWM | B/D/K | 写 300/读回；PWM 模式正负输出 |
+| 102/103 | Goal Current | B/D/J/U | 电流模式给定；模式 5 作电流限幅 |
+| 104–107 | Goal Velocity | B/D/I | 速度模式给定 |
+| 108–111 | Profile Acceleration | B/D/U | 写入后轨迹运动 |
+| 112–115 | Profile Velocity | B/D/U | 写入后轨迹运动 |
+| 116–119 | Goal Position | E/L/M/N/U | 位置运动、注册写、同步/批量写、间接映射 |
+| 120/121 | Realtime Tick | B/G | 1 ms 单位，与墙钟一致 |
+| 122 | Moving | B/H/U | 速度阈值判定；Profile 运动与高阈值测试 |
+| 123 | Moving Status | U | 运动中 bit0/bit2 |
+| 124/125 | Present PWM | K | 正/负 Goal PWM 输出 |
+| 126/127 | Present Current | F/J | 模式 0 电流反馈 |
+| 128–131 | Present Velocity | F/I/U | 速度模式与位置限速 |
+| 132–135 | Present Position | E/F/U | 运动、Homing、限位 |
+| 136–139 | Velocity Trajectory | U | Profile 运动中非 0 |
+| 140–143 | Position Trajectory | U | Profile 运动中读到多个中间值 |
+| 144/145 | Present Input Voltage | F | 30~100 (0.1 V) |
+| 146 | Present Temperature | F | 0~100 ℃ |
+| 147 | Backup Ready | F | 可读 |
+| 168–222 | Indirect Address 1..28 | B/N | 官方默认 224..251；目标范围 64~251；28 组逐组写到 LED(65) |
+| 224–251 | Indirect Data 1..28 | B/N | 默认 0；自映射时可作普通 RAM；通过各 Indirect Data 写/读 LED |
+
+## 5. 本轮跳过的保护动作测试
+
+以下按用户要求 **SKIP**，不触发保护动作：
+
+- 过流/过载保护（Hardware Error bit5，1 s 去抖）
+- 过温保护（bit2，200 ms）
+- 过压/欠压保护（bit0，50 ms）
+- Shutdown(63) 掩码选择停机行为
+- Hardware Error / Alert(bit7) 状态与状态包错误位
+- Current Limit(38) / PWM Limit(36) 的实际限幅/触发行为
+- 保护类温度/电压/电流阈值的保护触发
+
+阈值寄存器本身的默认值、读写和恢复在 B/T 组覆盖。
+
+速度模式钳位依据：ROBOTIS XL330-M288 e-Manual 的 Goal Velocity(104) 标注
+`Value Range = -Velocity Limit(44) ~ Velocity Limit(44)`，并明确
+“Goal Velocity(104) can not exceed Velocity Limit(44)”。
+本工程在 `dxl_apply_goal_velocity()` 中对速度模式有效给定做钳位。
+
+## 6. 已知未实现/本轮未自动测试的项
+
+1. **Drive Mode** 只实现 bit0（方向）和 bit3（写 Goal 自动使能）；其余位仅保存。bit0 的 0/1 方向相反已用原始编码器自动验证，但绝对 CW/CCW 仍需机械基准或人工观察。
+2. **PWM Slope** 斜坡对实际输出的影响无法通过控制表读数直接观测；只验证寄存器读写和持久化。
+3. **Return Delay Time** 只验证寄存器读写；响应时延未单独统计。
+4. **Protocol Type** 仅支持 2.0；写入寄存器值可读回，但协议栈不切换。
+5. **自定义诊断地址** 160~167 不属于标准控制表，不列入覆盖项；g_enc_good 在 162~165，原始编码器角度 166~167 仅用于 U8 方向验证。
+6. ID/Baud 的掉电持久化未单独重启验证；EEPROM 持久化用 PWMSlope(62) 代表项验证。
+7. 控制器协议错误帧（CRC 错、未知指令、非法长度等）未作为控制表项测试。

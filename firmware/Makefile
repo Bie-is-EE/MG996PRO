@@ -1,0 +1,97 @@
+# ---------------------------------------------------------------------------
+# CH32V203F8U6 (QFN20, 64KB Flash / 20KB SRAM)
+# 工具链: xPack riscv-none-elf-gcc 12.2.0  (gcc 12+ 必须显式 _zicsr)
+#
+# 用法:
+#   source ../scripts/env.sh
+#   make
+# ---------------------------------------------------------------------------
+
+MG_ROOT ?= $(abspath $(CURDIR)/..)
+SDK     ?= $(MG_ROOT)/sdk/ch32v20x
+SRC     := $(SDK)/EVT/EXAM/SRC
+
+CROSS   ?= riscv-none-elf-
+CC      := $(CROSS)gcc
+OBJCOPY := $(CROSS)objcopy
+OBJDUMP := $(CROSS)objdump
+SIZE    := $(CROSS)size
+
+TARGET  := firmware
+
+# CH32V203F8U6 -> D6 (startup 头注释已确认包含 CH32V203F8)
+STARTUP  := startup_ch32v20x_D6.S
+LDSCRIPT := $(SRC)/Ld/Link.ld
+
+ARCH    := -march=rv32imac_zicsr_zifencei -mabi=ilp32
+
+INCLUDES := -I. -I$(SRC)/Core -I$(SRC)/Debug -I$(SRC)/Peripheral/inc
+
+COMMON  := $(ARCH) -msmall-data-limit=8 -mno-save-restore -mcmodel=medany
+# ---- 构建模式: make (调试版) / make MODE=release (正式版) ----
+MODE    ?= debug
+ifeq ($(MODE),release)
+  MODE_DEF := -DAPP_MODE_DEBUG=0
+  BUILD    := build/release
+else
+  MODE_DEF := -DAPP_MODE_DEBUG=1
+  BUILD    := build
+endif
+
+CFLAGS  := $(COMMON) -Os -ffunction-sections -fdata-sections -fsigned-char \
+           -Wall -g -DCH32V20x_D6 $(MODE_DEF) -MMD -MP $(INCLUDES)
+ASFLAGS := $(ARCH) $(INCLUDES)
+
+LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
+           --specs=nano.specs --specs=nosys.specs \
+           -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map
+LDLIBS  := -lc -lm
+
+APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c
+ifeq ($(MODE),release)
+  APP_SRC += dxl.c
+endif
+APP_OBJ := $(addprefix $(BUILD)/,$(APP_SRC:.c=.o))
+
+vpath %.c $(SRC)/Core $(SRC)/Debug $(SRC)/Peripheral/src
+
+SDK_C   := core_riscv.c $(notdir $(wildcard $(SRC)/Peripheral/src/*.c))
+SDK_OBJ := $(addprefix $(BUILD)/sdk/,$(SDK_C:.c=.o))
+
+STARTUP_OBJ := $(BUILD)/startup_ch32v20x_D6.o
+
+OBJS := $(STARTUP_OBJ) $(APP_OBJ) $(SDK_OBJ)
+
+.PHONY: all clean size
+
+all: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).hex $(BUILD)/$(TARGET).bin
+
+$(BUILD)/$(TARGET).elf: $(OBJS)
+	$(CC) $(OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+	$(SIZE) $@
+
+$(BUILD)/$(TARGET).hex: $(BUILD)/$(TARGET).elf
+	$(OBJCOPY) -O ihex $< $@
+
+$(BUILD)/$(TARGET).bin: $(BUILD)/$(TARGET).elf
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -c $(CFLAGS) $< -o $@
+
+$(BUILD)/sdk/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -c $(CFLAGS) $< -o $@
+
+$(BUILD)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) -c $(ASFLAGS) $< -o $@
+
+size: $(BUILD)/$(TARGET).elf
+	$(SIZE) $<
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

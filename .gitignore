@@ -1,0 +1,32 @@
+# 大体积依赖(可用 README 说明的方式重新获取)
+sdk/
+tools/xpack-riscv-none-elf-gcc-12.2.0-1/
+tools/xpack-riscv-none-elf-gcc-12.2.0-1.tar.gz
+tools/wch-openocd/
+tools/openocd-wch/
+
+# 构建产物
+firmware/build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 上位机 Windows 打包产物
+host_ui/build/
+host_ui/dist/
+host_ui/.venv-build/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store

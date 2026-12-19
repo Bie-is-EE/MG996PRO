@@ -1,0 +1,15 @@
+# CH343 USB Single Serial (1a86:55d3) —— 遥测串口
+#
+# CH343 在开发板上作为 USART1 的 USB-TTL 转换器(4 Mbps 遥测口)。
+# 规则内容:
+#   1. tty 节点放开到 0666(不依赖 dialout 组)
+#   2. 阻止 ModemManager 探测/占用该串口
+#
+# 安装:
+#   sudo cp tools/61-ch343-serial.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# 装好后重新插拔 CH343 生效。
+
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", MODE="0666", ENV{ID_MM_DEVICE_IGNORE}="1"

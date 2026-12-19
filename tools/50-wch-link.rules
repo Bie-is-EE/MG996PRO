@@ -1,0 +1,15 @@
+# WCH-LinkE 调试器权限规则
+#
+# VID:PID = 1a86:8010
+#   来源: wch-openocd/src/jtag/drivers/wlinke.c
+#         static const uint16_t wlink_vids[] = {0x1a86, 0};
+#         static const uint16_t wlink_pids[] = {0x8010, 0};
+#
+# 安装:
+#   sudo cp tools/50-wch-link.rules /etc/udev/rules.d/50-wch-link.rules
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# 装好后重新插拔 WCH-LinkE 生效。
+
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="8010", MODE="0666"
