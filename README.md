@@ -36,7 +36,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 | 路径 | 内容 |
 |---|---|
 | [`firmware/`](firmware/) | 固件工程、`Makefile`、应用层与控制层源码 |
-| [`hardware/V1.0/`](hardware/V1.0/) | 当前版本硬件说明、原理图 PDF 与立创开源平台链接 |
+| [`hardware/V1.0/`](hardware/V1.0/) | 当前版本硬件说明、原理图 PDF、结构件 STEP 与开源平台链接 |
 | [`host_ui/`](host_ui/) | MG996Pro调试及使用说明 |
 | [`scripts/`](scripts/) | 环境安装、烧写、调试、总线工具脚本 |
 | [`tools/`](tools/) | WCH-LinkE / CH343 的 udev 权限规则 |
@@ -175,8 +175,9 @@ bash host_ui/start.sh 8081
 
 - [主板原理图 SCH_Schematic1_2026-12-17.pdf](hardware/V1.0/SCH_Schematic1_2026-12-17.pdf)
 - [驱动子板原理图 SCH_Schematic2_2026-12-17.pdf](hardware/V1.0/SCH_Schematic2_2026-12-17.pdf)
-
-硬件说明见 [hardware/V1.0/README.md](hardware/V1.0/README.md)；完整硬件资料见立创开源平台：[MG996Pro V1.0 硬件工程](https://oshwhub.com/bie_bw/project_atoyfmsj)。
+- [硬件说明与结构件 STEP 文件](hardware/V1.0/README.md)
+- [立创开源平台：MG996Pro V1.0 硬件工程](https://oshwhub.com/bie_bw/project_atoyfmsj)
+- [MakerWorld：MG996Pro 结构件模型](https://makerworld.com.cn/zh/models/3505558-qiong-gui-zong-xian-duo-ji-mg996pro#profileId-4169420)
 
 主要器件：
 
@@ -221,7 +222,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 
 ## 已知限制
 
-- 仓库内目前只有 V1.0 原理图 PDF；更多硬件资料（工程文件、BOM、Gerber 等，具体以平台页面为准）见立创开源平台：[MG996Pro V1.0 硬件工程](https://oshwhub.com/bie_bw/project_atoyfmsj)
+- 仓库内提供 V1.0 原理图 PDF 和结构件 STEP 文件；完整硬件工程（工程文件、BOM、Gerber 等，具体以平台页面为准）见立创开源平台：[MG996Pro V1.0 硬件工程](https://oshwhub.com/bie_bw/project_atoyfmsj)，3D 打印模型见 MakerWorld：[MG996Pro 结构件模型](https://makerworld.com.cn/zh/models/3505558-qiong-gui-zong-xian-duo-ji-mg996pro#profileId-4169420)
 - 只有一个输出轴编码器，背隙位于控制环内，性能存在硬上限
 - 默认不启用轨迹插值（Profile Velocity=0）：目标直接生效，运动中大幅修改目标位置可能过冲；需要平滑运动时设置 Profile Velocity/Acceleration
 - 外力将电机拧出保持死区时，可能产生短暂振荡
