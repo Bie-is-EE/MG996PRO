@@ -218,7 +218,7 @@ def wait_bootloader(raw, timeout=8.0):
     raise TimeoutError("未收到 Bootloader HELLO 应答：%s" % last_err)
 
 
-def parse_hello(payload):
+def parse_hello(payload, log=print):
     if len(payload) < 13:
         raise RuntimeError("HELLO 应答长度异常：%d" % len(payload))
     proto = payload[1]
@@ -226,8 +226,8 @@ def parse_hello(payload):
     hw_id = struct.unpack("<I", payload[4:8])[0]
     max_size = struct.unpack("<I", payload[8:12])[0]
     app_valid = payload[12]
-    print("Bootloader: proto=%d ver=0x%04X hw_id=%d max_app=%d app_valid=%d" %
-          (proto, boot_ver, hw_id, max_size, app_valid))
+    log("Bootloader: proto=%d ver=0x%04X hw_id=%d max_app=%d app_valid=%d" %
+        (proto, boot_ver, hw_id, max_size, app_valid))
     if proto != OTA_PROTO_VERSION:
         raise RuntimeError("协议版本不匹配：设备 %d，工具 %d" % (proto, OTA_PROTO_VERSION))
     if hw_id != OTA_HW_ID:
@@ -235,19 +235,27 @@ def parse_hello(payload):
     return max_size
 
 
-def ota_update(raw, image, version):
+def ota_update(raw, image, version, log=None, progress=None):
+    if log is None:
+        log = print
+    if not (1 <= version <= 255):
+        raise ValueError("版本号必须是 1..255（DXL Firmware Version 为单字节）")
     if len(image) == 0:
         raise ValueError("镜像文件为空")
     if len(image) > OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" % (len(image), OTA_APP_MAX_SIZE))
     crc = zlib.crc32(image) & 0xFFFFFFFF
-    print("镜像 %d 字节，CRC32=0x%08X，版本=%d" % (len(image), crc, version))
+    log("镜像 %d 字节，CRC32=0x%08X，版本=%d" % (len(image), crc, version))
 
     begin = struct.pack("<IIIII", OTA_HW_ID, version, len(image), crc, 0)
-    raw.request(OTA_CMD_BEGIN, begin, timeout=8.0, retries=3)
-    print("擦除完成，开始发送")
-
     pages = (len(image) + OTA_PAGE_SIZE - 1) // OTA_PAGE_SIZE
+    if progress:
+        progress("erase", 0, pages)
+    raw.request(OTA_CMD_BEGIN, begin, timeout=8.0, retries=3)
+    log("擦除完成，开始发送")
+
+    if progress:
+        progress("send", 0, pages)
     for i in range(pages):
         off = i * OTA_PAGE_SIZE
         chunk = image[off:off + OTA_PAGE_SIZE]
@@ -255,12 +263,19 @@ def ota_update(raw, image, version):
             chunk += b"\xFF" * (OTA_PAGE_SIZE - len(chunk))
         payload = struct.pack("<I", off) + chunk
         raw.request(OTA_CMD_DATA, payload, timeout=2.0, retries=6)
-        if (i + 1) % 16 == 0 or i + 1 == pages:
+        if progress:
+            progress("send", i + 1, pages)
+        elif (i + 1) % 16 == 0 or i + 1 == pages:
             print("\r发送 %d/%d 页 (%d%%)" % (i + 1, pages, 100 * (i + 1) // pages), end="")
-    print()
+    if progress is None:
+        print()
 
+    if progress:
+        progress("verify", pages, pages)
     raw.request(OTA_CMD_END, timeout=8.0, retries=3)
-    print("CRC 校验通过，App 描述页已提交，设备正在重启")
+    log("CRC 校验通过，App 描述页已提交，设备正在重启")
+    if progress:
+        progress("end", pages, pages)
     time.sleep(0.4)
 
 
@@ -270,7 +285,8 @@ def main():
                     help="TTL 串口（默认 $MG996PRO_PORT 或 /dev/ttyUSB0）")
     ap.add_argument("--image", default="firmware/build/release/firmware_release.bin",
                     help="Release App 的 .bin（链接地址 0x2100）")
-    ap.add_argument("--version", type=int, default=1, help="写入描述页的 App 版本号（默认 1）")
+    ap.add_argument("--version", type=int, default=1,
+                    help="写入描述页的 App 版本号，1..255（默认 1，DXL Firmware Version 会显示它）")
     ap.add_argument("--id", type=int, default=1, help="App 当前 DXL ID（默认 1）")
     ap.add_argument("--app-baud", type=int, default=4000000,
                     choices=[9600, 57600, 115200, 1000000, 2000000, 3000000, 4000000],

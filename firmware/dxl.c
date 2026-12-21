@@ -30,6 +30,8 @@
 /* ---- 运行参数(第 2 步之后可以写) ---- */
 static volatile uint8_t s_id     = 1u;
 static volatile uint8_t s_baud   = 6u;      /* 6 = 4 Mbps */
+/* OTA 描述页的 App 版本；默认/无有效描述页时退回编译值。 */
+static uint8_t s_fw_version = DXL_FW_VERSION;
 
 /* ---- 统计 ---- */
 static volatile uint32_t s_frames = 0, s_badcrc = 0, s_unknown = 0;
@@ -223,6 +225,7 @@ volatile uint8_t         g_wd_tripped = 0u;
  * 0=还没写过  1=成功  2=擦除失败  3=写入失败  4=回读不符 */
 
 static void dxl_cfg_load(void);             /* 实现在文件末尾 */
+static void dxl_load_app_version(void);     /* 实现在 dxl_should_reply 之后 */
 static void dxl_reset_goal_limits(void);   /* 实现在文件末尾 */
 static void dxl_reapply_opmode(void);      /* 实现在文件末尾 */
 static void dxl_indirect_defaults(void);   /* 实现在下面 */
@@ -247,6 +250,7 @@ static void dxl_safe_startup_goals(void);  /* 实现在文件末尾 */
 
 void dxl_init(void)
 {
+    dxl_load_app_version();
     /* 先应用 Flash 里保存的配置(ID/波特率/OpMode 等) */
     dxl_cfg_load();
     s_rxlen  = 0;
@@ -508,7 +512,7 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
           case DXL_ADDR_MODEL_INFO + 1u:   *out = (uint8_t)((DXL_MODEL_INFO >> 8) & 0xFFu);  return 1u;
           case DXL_ADDR_MODEL_INFO + 2u:   *out = (uint8_t)((DXL_MODEL_INFO >> 16) & 0xFFu); return 1u;
           case DXL_ADDR_MODEL_INFO + 3u:   *out = (uint8_t)((DXL_MODEL_INFO >> 24) & 0xFFu); return 1u;
-        case DXL_ADDR_FIRMWARE:          *out = DXL_FW_VERSION;                           return 1u;
+        case DXL_ADDR_FIRMWARE:          *out = s_fw_version;                             return 1u;
         case DXL_ADDR_ID:                *out = s_id;                                     return 1u;
         case DXL_ADDR_BAUD_RATE:         *out = s_baud;                                   return 1u;
         case DXL_ADDR_PROTOCOL_TYPE:     *out = DXL_PROTOCOL_TYPE;                        return 1u;
@@ -854,6 +858,22 @@ static uint8_t dxl_should_reply(uint8_t inst)
     return 1u;
 }
 
+/* DXL Firmware Version(6) 显示当前安装的 OTA App 版本。
+ * 描述页由 Bootloader 在启动前校验；这里只取 app_version(1~255)。 */
+static void dxl_load_app_version(void)
+{
+    const ota_header_t *h = (const ota_header_t *)OTA_HEADER_ADDR_FLASH;
+
+    s_fw_version = DXL_FW_VERSION;
+    if(h->magic == OTA_HEADER_MAGIC &&
+       h->header_version == OTA_HEADER_VERSION &&
+       h->hw_id == OTA_HW_ID &&
+       h->app_version >= 1u && h->app_version <= 255u)
+    {
+        s_fw_version = (uint8_t)h->app_version;
+    }
+}
+
 static void dxl_handle(uint8_t *f, uint16_t flen)
 {
     uint8_t  id   = f[4];
@@ -929,7 +949,7 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
             /* PING 状态包参数 3 个(官方): Model LSB, Model MSB, 固件版本 */
             out[0] = (uint8_t)(DXL_MODEL_NUMBER & 0xFFu);
             out[1] = (uint8_t)(DXL_MODEL_NUMBER >> 8);
-            out[2] = (uint8_t)DXL_FW_VERSION;
+            out[2] = s_fw_version;
             /* 广播 PING 也要回复 —— Dynamixel Wizard 的扫描就是靠这个:
              * 发 ID=0xFE 的 PING, 总线上每个设备用自己的 ID 应答。
              * 跳过广播的话 Wizard 就扫不到设备。 */
@@ -2237,10 +2257,12 @@ static void dxl_cfg_load(void)
         dxl_cfg_read(s_cfg_log.latest_slot, &rec);
         if(dxl_cfg_record_valid(&rec) != 0u)
         {
-            /* 只恢复可写地址；型号/固件版本等只读项由固件自己提供。 */
+            /* 只恢复“已定义且可写”的地址；型号/固件版本等只读项由固件自己提供。
+             * ct_attr bit0=已定义/可读, bit1=可写。这里不能只看 bit0，
+             * 否则旧配置记录会把 Firmware Version(6) 等只读值覆盖住。 */
             for(i = 0; i < DXL_EEPROM_LEN; i++)
             {
-                if(ct_attr[i] & 1u)
+                if((ct_attr[i] & 3u) == 3u)
                 {
                     s_ct_ovr[i] = rec.ct[i];
                     ct_mark((uint16_t)i);

@@ -20,7 +20,7 @@
 | `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 代码 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 36,148 B，App 区余量约 16.8 KB。Debug App 占 61,216 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 36,220 B，App 区余量约 16.8 KB。Debug App 占 61,216 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -51,7 +51,7 @@ Bootloader 与 App 使用不同的 startup：
 - 传输协议里的 CRC 同样使用标准 CRC-32（IEEE，Python `zlib.crc32`）
 - 描述页 **最后写入**；写成功后 Bootloader 才认为 App 可启动
 - 上电时 Bootloader 校验描述页 magic/格式/型号/大小/header CRC/app CRC
-- app_version 目前作为版本元数据保存，**不做防降级/版本比较**
+- app_version 范围 `1..255`；App 启动时读取它并作为 DXL `Firmware Version(6)` 显示，**不做防降级/版本比较**
 - 没有数字签名；CRC 只保证传输/Flash 完整性，不能防恶意固件
 
 ## 3. 启动流程
@@ -166,7 +166,7 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 36,148 B）：
+实测（Release 36,220 B）：
 
 - 正常触发 OTA：约 2.8 s
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成
@@ -220,11 +220,12 @@ python3 scripts/ota.py \
 - `--id`：App 当前 DXL ID（默认 1）
 - `--app-baud`：App 当前 DXL 波特率（默认 4000000）
 - `--no-trigger`：设备已经停在 Bootloader 时使用（例如首次烧完 Bootloader、App 损坏或断电恢复）
-- `--version`：写入描述页的版本号
+- `--version`：写入描述页的版本号，范围 1..255；App 重启后 DXL `Firmware Version(6)` 显示该值
 - 需要 Python `pyserial`
 
 > 如果 App 运行在自定义 ID/波特率，触发阶段必须给出对应的 `--id`/`--app-baud`；
 > 进入 Bootloader 后固定为 4 Mbps、无 ID。
+> 也可以用 [`flash_ui/`](../flash_ui/README.md) 的浏览器界面完成扫描、寄存器读写和单台 OTA。
 
 ## 8. 限制
 
@@ -232,7 +233,6 @@ python3 scripts/ota.py \
 - Bootloader 自身不能通过 TTL 升级，只能 WCH-Link；升级 Bootloader 可能影响配置页
 - 只有 Release 支持 OTA；Debug 直接烧录到 `0x00000000`，**会覆盖 Bootloader**
 - 单台舵机；无 ID 寻址，多机总线需要后续增加地址/时序
-- 无签名/加密；app_version 仅记录，不防降级
-- 描述页里的 app_version 目前不改变 DXL `Firmware Version(6)`（后者仍是编译值 1）
+- 无签名/加密；不防降级
 - 触发依赖 App 还在运行；App 卡死时没有上电等待窗口，需要 WCH-Link 或擦除 App 后恢复
 - 首次安装/某些 OpenOCD 烧写流程可能整片擦除配置页；正常 OTA 不会

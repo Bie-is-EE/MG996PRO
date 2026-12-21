@@ -69,7 +69,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 |---:|---|---|---|
 | 0 | Model Number | A/B | 1200 |
 | 2 | Model Information | A | 996 (项目标识) |
-| 6 | Firmware Version | A | 1 |
+  | 6 | Firmware Version | A | 描述页 app_version（默认 1） |
 | 7 | ID | B/S | 改为 2 后旧 ID 不应答，再恢复 1 |
 | 8 | Baud Rate | B/S | 3(1 Mbps) 与 6(4 Mbps) 实际切换并恢复 |
 | 9 | Return Delay Time | B/T | 寄存器读写；响应时延未单独计时 |

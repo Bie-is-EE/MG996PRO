@@ -22,6 +22,8 @@ HW_ID = 996
 
 
 def make_header(app, version):
+    if not (1 <= version <= 255):
+        raise ValueError("版本号必须是 1..255")
     if len(app) == 0 or len(app) > APP_MAX:
         raise ValueError("App 大小 %d 超出范围 1..%d" % (len(app), APP_MAX))
     h = bytearray(b"\xFF" * HEADER_SIZE)

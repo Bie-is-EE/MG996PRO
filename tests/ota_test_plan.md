@@ -20,6 +20,9 @@ python3 tests/ct_test.py
 要求 312 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
+说明：`Firmware Version(6)` 现在来自描述页 `app_version`；A 组验证它在
+1..255 且广播 PING 状态包中的版本字节与 READ 一致，不再写死为 1。
+
 ## Bootloader 握手
 
 1. App 正常运行，执行 DXL 写地址 159=1；或先烧 Bootloader、App 无效时直接上电。
@@ -55,8 +58,9 @@ python3 scripts/ota.py \
 
 - App 应答 DXL 触发 err=0
 - Bootloader HELLO app_valid=1（App 有效、由触发进入）
-- 发送 142 页（36,148 B）完成
-- 设备自动重启，DXL PING/READ 正常，Torque=0
+  - 发送 142 页（36,220 B）完成
+  - 设备自动重启，DXL PING/READ 正常，Torque=0
+  - DXL `Firmware Version(6)` 等于本次 `--version`（PING 状态包中的固件字节也一致）
 - 约 2.8 s（本机实测）
 - 触发、收发、CRC、描述页提交全流程无超时
 

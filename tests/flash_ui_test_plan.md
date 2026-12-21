@@ -1,0 +1,64 @@
+# MG996Pro 烧录/DXL 上位机测试计划
+
+适用范围：`flash_ui/` 浏览器服务、Release 固件、当前单台 Bootloader。
+
+## 前提
+
+- Release App 正常运行，TTL 串口空闲
+- `python3 -m pip install -r flash_ui/requirements.txt`
+- 服务启动：`bash flash_ui/start.sh 8082`（或 `python3 flash_ui/flash_server.py`）
+- 浏览器打开 `http://127.0.0.1:8082`
+
+## 1. 扫描与基本信息
+
+1. 选择 CH343 TTL 串口，默认只勾选 4 Mbps，ID 范围 0–252。
+2. 点击“扫描设备”。
+3. 检查列表中的 ID、波特率、型号、Model Info 和第 6 号寄存器的
+   **Firmware Version**。
+4. 选择设备，确认右侧基本信息与列表一致，版本号大字号显示。
+5. 把 App 改成 1 Mbps 后同时勾选 4 Mbps + 1 Mbps，扫描应只能找到 1 Mbps 项。
+6. 全部勾选并全 ID 范围扫描，点击“取消”应立即停止并释放总线。
+
+本机实测通过；默认 4 Mbps 全 ID 扫描约 2 秒。
+
+## 2. 自定义寄存器
+
+1. 选中设备，点击“读取”。
+2. 检查地址 148–167 共 20 字节都被读取，列表显示 148/149/150/152/153/
+   154–157/158/159/160–161/162–165/166–167。
+3. 159 的读取值应为 0；配置结果、脏标志、序号等应有动态解释。
+
+本机实测通过。
+
+## 3. 原始地址
+
+1. 读地址 6、长度 1，值应等于当前 Firmware Version。
+2. 写 RAM 地址 65(LED) = 1，再读回 1；再写 0。不得改变配置页。
+3. 打开 Torque Enable(64)，尝试写地址 24(MovingThreshold) 应被拒绝；
+   关闭扭矩后允许写入。
+4. 写地址 159 应被工具拒绝，必须走“固件升级”页。
+5. 修改 Baud Rate(8) 后重新扫描，设备应出现在新波特率下。
+
+本机实测通过。
+
+## 4. OTA 与版本显示
+
+1. 选 Release `.bin`，当前固件版本 1，版本号填 2，点击“开始升级”。
+2. 观察日志：DXL 触发、Bootloader HELLO、擦除、142 页发送、校验、重启。
+3. 升级成功后页面自动重读设备，Firmware Version 应从 1 变为 2；
+   版本号输入框自动变为 3。
+4. 再执行一次 OTA，配置（如 MovingThreshold）应保持不变。
+5. 烧 Bootloader only 使 App 无效，勾选“直接连接 Bootloader”，
+   用 `--no-trigger` 等价路径完成升级并重新显示版本。
+
+本机实测通过；OTA 约 4–5 秒，不包含手动选文件时间。
+
+## 5. 回归
+
+```bash
+export MG996PRO_PORT=/dev/serial/by-id/...
+python3 tests/ct_test.py
+```
+
+要求仍为 **312 PASS / 0 FAIL / 6 SKIP**；组 A 的 Firmware Version 检查应
+与实际 OTA 描述页版本一致，广播 PING 里的固件字节也应一致。

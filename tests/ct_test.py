@@ -879,13 +879,16 @@ def main():
     check("A", "Model Information(2) == 996(项目标识)", info == 996,
           "读到 %s" % info)
     ver = d.read(6, 1)
-    check("A", "Firmware Version(6) == 1", ver == 1, "读到 %s" % ver)
+    check("A", "Firmware Version(6) 可读(1..255)", isinstance(ver, int) and 1 <= ver <= 255,
+          "读到 %s（来自 OTA 描述页）" % ver)
     proto = d.read(13, 1)
     check("A", "Protocol Type(13) == 2", proto == 2, "读到 %s" % proto)
     pb, _ = d.xfer(frame(0xFE, 0x01), 0.15)
     check("A", "广播 PING 用本机 ID 应答",
-          pb is not None and (pb[9] | (pb[10] << 8)) == 1200,
-          "model=%s" % (None if pb is None else pb[9] | (pb[10] << 8)))
+          pb is not None and pb[4] == 1 and
+          (pb[9] | (pb[10] << 8)) == 1200 and ver is not None and pb[11] == ver,
+          "id/model/fw=%s" % ((None if pb is None else
+                               (pb[4], pb[9] | (pb[10] << 8), pb[11])),))
     pbad, _ = d.xfer(frame(2, 0x01), 0.15)
     check("A", "其他 ID PING 不应答", pbad is None, "")
 

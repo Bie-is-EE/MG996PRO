@@ -26,6 +26,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 - **Dynamixel Protocol 2.0 从站**（正式版）：按 XL330-M288 控制表实现常用寄存器（含 Profile 轨迹、Homing、限位、Sync/Bulk、Factory Reset 等），Model Number = 1200
 - **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 4 Mbps 轻量裸协议和 WCH 快速页编程写入，CRC32 校验后提交描述页
 - **MG996Pro调试**（`host_ui/`）：Python 标准库 HTTP 服务 + pyserial + 内嵌浏览器页面；支持 Linux / Windows，可打包成 Windows exe；支持实时曲线、参数整定、阶跃测试、带宽扫频、突发采集示波器、总线压测
+- **烧录/DXL 上位机**（`flash_ui/`）：多舵机扫描与固件版本显示、MG996Pro 自定义寄存器读取、原始地址读写、单台 TTL OTA
 - **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
 - **保护**：默认电流限幅 2200 mA、温度保护 70 °C、过流/过温保护；力矩关闭时高阻滑行
 - **开发脚本**：工具链/SDK/OpenOCD 安装、烧写、串口抓包、总线回环、控制表测试
@@ -39,6 +40,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 | [`firmware/`](firmware/) | 固件工程、`Makefile`、应用层与控制层源码 |
 | [`hardware/V1.0/`](hardware/V1.0/) | 当前版本硬件说明、原理图 PDF、结构件 STEP 与开源平台链接 |
 | [`host_ui/`](host_ui/) | MG996Pro调试及使用说明 |
+| [`flash_ui/`](flash_ui/) | 烧录/DXL 浏览器上位机：扫描、自定义寄存器、OTA |
 | [`scripts/`](scripts/) | 环境安装、烧写、调试、总线工具脚本 |
 | [`tools/`](tools/) | WCH-LinkE / CH343 的 udev 权限规则 |
 | [`docs/`](docs/) | 设计说明、MG996Pro 控制表、调试协议与中断优化记录 |
@@ -196,6 +198,21 @@ python3 scripts/ota.py --port /dev/ttyACM0 \
 
 完整布局、描述页格式、协议、恢复流程和限制见 [docs/OTA.md](docs/OTA.md)。
 
+### 7. 烧录/DXL 上位机
+
+独立的浏览器式工具位于 [`flash_ui/`](flash_ui/README.md)：
+支持多波特率/多 ID 扫描，显示 ID、型号、Model Info 和固件版本，读取
+MG996Pro 自定义寄存器（148–167）、原始地址读写，以及单台 TTL OTA。
+固件版本来自 OTA 描述页的 `app_version`，升级到版本 2 后会显示 2。
+
+```bash
+python3 -m pip install -r flash_ui/requirements.txt
+bash flash_ui/start.sh 8082
+# 浏览器打开 http://127.0.0.1:8082
+```
+
+当前 Bootloader 仍为单台、无 ID 寻址；该工具不集成 WCH-Link/OpenOCD 烧写。
+
 ---
 
 ## 硬件
@@ -242,6 +259,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 - [tests/ct_test_plan.md](tests/ct_test_plan.md)：控制表逐项测试计划（保护动作类本轮跳过）
 - [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
 - [tests/ota_test_plan.md](tests/ota_test_plan.md)：Bootloader/TTL OTA 测试计划
+- [tests/flash_ui_test_plan.md](tests/flash_ui_test_plan.md)：烧录/DXL 浏览器上位机测试计划
 - [scripts/bus-echo-test.py](scripts/bus-echo-test.py)：TTL 总线回环测试
 - [scripts/sniff-bus.py](scripts/sniff-bus.py)：双串口同时在总线上抓包
 - [scripts/read-serial.py](scripts/read-serial.py)：读取 WCH-Link 虚拟串口日志
@@ -275,6 +293,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 | [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md) | MG996Pro 控制表、与 XL330-M288 的差异及未实现功能 |
 | [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md) | Dynamixel 2.0 从站实现状态与分步计划 |
 | [docs/OTA.md](docs/OTA.md) | Bootloader 布局、App 描述页、TTL OTA 协议与恢复流程 |
+| [flash_ui/README.md](flash_ui/README.md) | 烧录/DXL 浏览器上位机功能与使用说明 |
 | [docs/ISR_OPTIMIZATION.md](docs/ISR_OPTIMIZATION.md) | 中断负载优化记录 |
 | [docs/DRIVE_MODE_DEBUG.md](docs/DRIVE_MODE_DEBUG.md) | Drive Mode 抖动问题排查与修复记录 |
 

@@ -1,0 +1,1116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MG996Pro 烧录上位机</title>
+<style>
+:root{
+  --bg:#07101f; --bg2:#0c172a; --panel:#101c31; --panel2:#14233d;
+  --line:#253653; --text:#e8f0ff; --muted:#91a4c4; --dim:#63789a;
+  --accent:#45e0a9; --accent2:#62a8ff; --warn:#ffc857; --danger:#ff7180;
+  --mono:"Cascadia Mono","Consolas","SFMono-Regular",monospace;
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{margin:0;padding:0}
+body{
+  min-height:100vh; color:var(--text);
+  background:
+    radial-gradient(1100px 560px at 8% -8%, #15355a 0%, transparent 58%),
+    radial-gradient(900px 520px at 104% 10%, #103b3b 0%, transparent 55%),
+    var(--bg);
+  font:14px/1.55 "Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+}
+button,input,select{font:inherit}
+button{cursor:pointer}
+button:disabled{cursor:not-allowed;opacity:.42}
+.wrap{max-width:1320px;margin:0 auto;padding:24px 22px 38px}
+.topbar{display:flex;justify-content:space-between;gap:20px;align-items:flex-start;margin-bottom:18px}
+.eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:2.1px}
+h1{margin:3px 0 3px;font-size:31px;letter-spacing:.3px}
+.subtitle{margin:0;color:var(--muted);font-size:13px}
+.top-meta{display:flex;gap:9px;align-items:center;padding-top:7px;flex-wrap:wrap;justify-content:flex-end}
+.pill{display:inline-flex;align-items:center;border:1px solid var(--line);
+  background:#0e1b30;border-radius:999px;padding:5px 11px;color:var(--muted);font-size:12px}
+.pill.live{color:var(--accent);border-color:#246850}
+.panel{
+  background:linear-gradient(180deg,rgba(20,36,62,.95),rgba(13,24,43,.95));
+  border:1px solid var(--line);border-radius:14px;
+  box-shadow:0 12px 34px rgba(0,0,0,.18);padding:16px;
+}
+.panel + .panel{margin-top:14px}
+.scan-panel{display:flex;flex-direction:column;gap:13px}
+.scan-row{display:flex;gap:15px;flex-wrap:wrap;align-items:flex-end}
+.field{display:flex;flex-direction:column;gap:6px;min-width:170px}
+.field.grow{flex:1 1 230px}
+.field > label,.field-label{color:var(--muted);font-size:12px;font-weight:600}
+select,input[type=text],input[type=number],input[type=file]{
+  background:#0a1427;border:1px solid var(--line);border-radius:8px;color:var(--text);
+  padding:8px 10px;outline:none;min-height:36px;
+}
+select:focus,input:focus{border-color:var(--accent2);box-shadow:0 0 0 2px rgba(98,168,255,.14)}
+select option{background:#0a1427}
+input[type=number]{width:88px}
+.checks{display:flex;flex-wrap:wrap;gap:7px}
+.check-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #293b5d;
+  padding:5px 9px;border-radius:8px;color:#c7d6ee;background:#0b172b;font-size:12px;user-select:none}
+.check-chip input{accent-color:var(--accent);margin:0}
+.id-range{display:flex;align-items:center;gap:7px}
+.btn{
+  border:1px solid #304665;border-radius:8px;background:#12233e;color:#d9e7ff;
+  padding:8px 14px;min-height:36px;font-weight:600;
+}
+.btn:hover:not(:disabled){background:#193051;border-color:#466695}
+.btn.primary{background:linear-gradient(180deg,#2bd2a1,#17ac85);border-color:#2bd2a1;color:#041712}
+.btn.primary:hover:not(:disabled){filter:brightness(1.08)}
+.btn.ghost{background:transparent}
+.btn.danger{background:#311725;border-color:#6d3047;color:#ffd6df}
+.scan-progress{display:flex;flex-direction:column;gap:7px}
+.progress-head{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:12px}
+.progress-track{height:7px;border-radius:999px;background:#081324;border:1px solid #1b2a43;overflow:hidden}
+.progress-track > div{height:100%;width:0%;border-radius:999px;
+  background:linear-gradient(90deg,#2bd2a1,#62a8ff);transition:width .18s linear}
+.main-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(340px,1fr);gap:14px;margin-top:14px}
+.panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:11px}
+.panel-head h2,.tab-title{margin:0;font-size:16px;letter-spacing:.2px}
+.chips{color:var(--muted);font-size:12px}
+.table-wrap{overflow:auto;border:1px solid #1d2c46;border-radius:9px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #1d2c46;white-space:nowrap}
+th{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.5px;background:#0b162a}
+tbody tr:last-child td{border-bottom:0}
+tbody tr.device-row{cursor:pointer}
+tbody tr.device-row:hover{background:#13233d}
+tbody tr.device-row.selected{background:linear-gradient(90deg,rgba(43,210,161,.18),rgba(98,168,255,.09));
+  box-shadow:inset 3px 0 0 var(--accent)}
+.fw-badge{display:inline-flex;align-items:center;justify-content:center;min-width:34px;
+  padding:2px 8px;border-radius:999px;background:#112f2a;color:var(--accent);
+  border:1px solid #236852;font-weight:700;font-variant-numeric:tabular-nums}
+.empty{padding:26px 14px;text-align:center;color:var(--muted);border:1px dashed #273957;border-radius:9px}
+.info-card{display:flex;flex-direction:column;gap:13px}
+.version-hero{
+  border:1px solid #235d58;border-radius:12px;padding:14px 16px;
+  background:radial-gradient(420px 170px at 15% 0%,rgba(69,224,169,.17),transparent 70%),#0c1c24;
+  display:grid;grid-template-columns:1fr auto;gap:5px 12px;align-items:center;
+}
+.version-hero .hero-label{font-size:11px;letter-spacing:1.1px;text-transform:uppercase;color:#8ad7c1;font-weight:700}
+.version-hero .hero-value{grid-column:2;grid-row:1 / span 2;font-size:47px;line-height:1;
+  color:var(--accent);font-weight:800;font-variant-numeric:tabular-nums}
+.version-hero .hero-sub{color:#7393a7;font-size:11px}
+.info-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.info-item{border:1px solid #1f304c;border-radius:9px;background:#0b172b;padding:9px 11px}
+.info-item span{display:block;color:var(--muted);font-size:11px;margin-bottom:2px}
+.info-item b{font-size:13px;font-weight:650;color:#deebff;font-variant-numeric:tabular-nums}
+.tools{margin-top:14px}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:-2px 0 15px;overflow:auto}
+.tab-btn{background:transparent;border:0;color:var(--muted);padding:10px 15px;border-bottom:2px solid transparent;font-weight:650}
+.tab-btn:hover{color:var(--text)}
+.tab-btn.active{color:var(--accent);border-bottom-color:var(--accent)}
+.tab-panel{display:none}
+.tab-panel.active{display:block}
+.tab-head{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:12px}
+.tab-desc{margin:4px 0 0;color:var(--muted);font-size:12px}
+.tool-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
+.tool-row .field{min-width:130px}
+.status-line{min-height:20px;margin:10px 0;color:var(--muted);font-size:12px;white-space:pre-wrap}
+.status-line.error{color:#ffb1ba}
+.status-line.ok{color:var(--accent)}
+.warn-box{margin-top:11px;border:1px solid #60502a;background:#271f0f;border-radius:9px;
+  padding:10px 12px;color:#efd8a5;font-size:12px}
+.result{min-height:44px;margin:12px 0 0;padding:11px 12px;border:1px solid #1e2e49;border-radius:9px;
+  background:#091427;color:#bcd1ef;font:12px/1.65 var(--mono);white-space:pre-wrap;overflow:auto}
+.log{height:220px;margin:12px 0 0;padding:11px 12px;border:1px solid #1e2e49;border-radius:9px;
+  background:#080f1d;color:#9fc0ee;font:12px/1.65 var(--mono);white-space:pre-wrap;overflow:auto}
+.ota-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
+.ota-form .field{min-width:155px}
+.file-field{flex:1 1 230px}
+.file-name{margin:7px 0 0;color:var(--muted);font-size:12px}
+.check-line{display:flex;gap:8px;align-items:center;margin:12px 0;color:#c6d6ee;font-size:13px}
+.check-line input{accent-color:var(--warn)}
+.ota-actions{display:flex;gap:10px;align-items:center;margin-top:4px}
+.progress-compact{margin-top:14px}
+.custom-note{margin:11px 0 0;color:var(--dim);font-size:12px}
+.value-cell{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)}
+.toast{
+  position:fixed;right:20px;bottom:20px;max-width:min(520px,calc(100vw - 40px));
+  border:1px solid #33517b;background:#101f38;color:#e7f1ff;border-radius:11px;
+  padding:11px 14px;box-shadow:0 12px 38px rgba(0,0,0,.42);z-index:20;font-size:13px;
+}
+.toast.error{border-color:#6f3242;background:#2a1420;color:#ffd5dc}
+.toast.ok{border-color:#28684f;background:#0f2922;color:#c5ffe9}
+footer{color:var(--dim);font-size:11px;margin-top:20px;line-height:1.8}
+code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-radius:5px;padding:1px 5px}
+@media (max-width: 980px){
+  .main-grid{grid-template-columns:1fr}
+  .version-hero .hero-value{font-size:42px}
+}
+@media (max-width: 620px){
+  .wrap{padding:16px 12px 30px}
+  h1{font-size:25px}
+  .topbar{flex-direction:column}
+  .top-meta{justify-content:flex-start;padding-top:0}
+  .field{min-width:140px}
+  .info-grid{grid-template-columns:1fr}
+  .panel{padding:13px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">MG996PRO · TTL BUS TOOL</div>
+      <h1>烧录上位机</h1>
+      <p class="subtitle">DXL Protocol 2.0 · 多舵机扫描 · 自定义寄存器 · 单台 TTL OTA</p>
+    </div>
+    <div class="top-meta">
+      <span class="pill live">Release OTA</span>
+      <span class="pill">Bootloader 固定 4 Mbps</span>
+      <button id="refreshPortsBtn" class="btn ghost" type="button">刷新串口</button>
+    </div>
+  </header>
+
+  <section class="panel scan-panel">
+    <div class="scan-row">
+      <div class="field grow">
+        <label for="portSel">TTL 串口</label>
+        <select id="portSel"></select>
+      </div>
+      <div class="field" style="min-width:250px;flex:1 1 280px">
+        <span class="field-label">扫描波特率（可多选）</span>
+        <div id="baudChecks" class="checks"></div>
+      </div>
+      <div class="field">
+        <span class="field-label">扫描 ID 范围</span>
+        <div class="id-range">
+          <input id="idStart" type="number" min="0" max="252" value="0" aria-label="起始 ID">
+          <span class="muted">–</span>
+          <input id="idEnd" type="number" min="0" max="252" value="252" aria-label="结束 ID">
+        </div>
+      </div>
+      <div class="field" style="min-width:auto">
+        <span class="field-label">&nbsp;</span>
+        <div style="display:flex;gap:8px">
+          <button id="scanBtn" class="btn primary" type="button">扫描设备</button>
+          <button id="cancelScanBtn" class="btn ghost" type="button" disabled>取消</button>
+        </div>
+      </div>
+    </div>
+    <div class="scan-progress">
+      <div class="progress-head">
+        <span id="scanStatus">尚未扫描</span>
+        <span id="scanPct"></span>
+      </div>
+      <div class="progress-track"><div id="scanFill"></div></div>
+    </div>
+  </section>
+
+  <div class="main-grid">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>扫描到的舵机</h2>
+        <span id="deviceCount" class="chips">0 台</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>波特率</th>
+              <th>型号</th>
+              <th>Model Info</th>
+              <th>固件版本</th>
+            </tr>
+          </thead>
+          <tbody id="deviceBody"></tbody>
+        </table>
+      </div>
+      <div id="deviceEmpty" class="empty" style="margin-top:10px">
+        点击“扫描设备”。默认扫描 4 Mbps，可勾选其它波特率。
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>当前设备信息</h2>
+        <span id="infoTag" class="chips"></span>
+      </div>
+      <div id="infoEmpty" class="empty">
+        选择一台舵机后显示基本信息。固件版本来自 DXL 控制表地址 6。
+      </div>
+      <div id="infoCard" class="info-card" hidden>
+        <div class="version-hero">
+          <div class="hero-label">Firmware Version</div>
+          <div id="infoFw" class="hero-value">—</div>
+          <div class="hero-sub">DXL 控制表地址 6 · OTA 描述页 App 版本</div>
+        </div>
+        <div class="info-grid">
+          <div class="info-item"><span>型号</span><b id="infoModel">—</b></div>
+          <div class="info-item"><span>Model Number</span><b id="infoModelNumber">—</b></div>
+          <div class="info-item"><span>Model Information</span><b id="infoModelInfo">—</b></div>
+          <div class="info-item"><span>ID</span><b id="infoId">—</b></div>
+          <div class="info-item"><span>波特率</span><b id="infoBaud">—</b></div>
+          <div class="info-item"><span>Baud Rate Index</span><b id="infoBaudIndex">—</b></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel tools">
+    <nav class="tabs" aria-label="功能页签">
+      <button class="tab-btn active" type="button" data-tab="custom">自定义寄存器</button>
+      <button class="tab-btn" type="button" data-tab="raw">原始地址</button>
+      <button class="tab-btn" type="button" data-tab="ota">固件升级</button>
+    </nav>
+
+    <div id="tab-custom" class="tab-panel active">
+      <div class="tab-head">
+        <div>
+          <h2 class="tab-title">MG996Pro 自定义寄存器</h2>
+          <p class="tab-desc">地址 148–167 的自定义诊断区；一次 READ 读回全部 20 字节。</p>
+        </div>
+        <button id="readCustomBtn" class="btn primary" type="button" disabled>读取</button>
+      </div>
+      <div id="customStatus" class="status-line">请先选择设备。</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>地址</th>
+              <th>名称</th>
+              <th>字节</th>
+              <th>值</th>
+              <th>解释</th>
+            </tr>
+          </thead>
+          <tbody id="customBody"></tbody>
+        </table>
+      </div>
+      <p class="custom-note">
+        除地址 159（OTA 触发）外，这些地址是只读诊断。写标准控制表请使用“原始地址”页；
+        写地址 159 会触发升级，请在“固件升级”页操作。
+      </p>
+    </div>
+
+    <div id="tab-raw" class="tab-panel">
+      <div class="tab-head">
+        <div>
+          <h2 class="tab-title">原始地址读写</h2>
+          <p class="tab-desc">直接发送 DXL Protocol 2.0 READ / WRITE；可读写任意 0–255 地址。</p>
+        </div>
+      </div>
+      <div class="tool-row">
+        <div class="field">
+          <label for="rawAddr">地址</label>
+          <input id="rawAddr" type="text" value="6" placeholder="如 6 或 0x06">
+        </div>
+        <div class="field" style="min-width:110px">
+          <label for="rawSize">字节数</label>
+          <select id="rawSize">
+            <option value="1">1 字节</option>
+            <option value="2">2 字节</option>
+            <option value="4">4 字节</option>
+          </select>
+        </div>
+        <div class="field" style="min-width:200px">
+          <label for="rawValue">写入值（十进制或 0x 十六进制）</label>
+          <input id="rawValue" type="text" placeholder="如 0x00000001">
+        </div>
+        <div class="field" style="min-width:auto">
+          <span class="field-label">&nbsp;</span>
+          <div style="display:flex;gap:8px">
+            <button id="rawReadBtn" class="btn" type="button" disabled>读取</button>
+            <button id="rawWriteBtn" class="btn primary" type="button" disabled>写入</button>
+          </div>
+        </div>
+      </div>
+      <div class="warn-box">
+        写地址 0–63 的 EEPROM 区前会自动读取 Torque Enable(64)，未关闭扭矩时拒绝写入。
+        修改 ID/波特率后需要重新扫描。
+      </div>
+      <pre id="rawResult" class="result">尚未操作</pre>
+    </div>
+
+    <div id="tab-ota" class="tab-panel">
+      <div class="tab-head">
+        <div>
+          <h2 class="tab-title">Release 固件升级（TTL OTA）</h2>
+          <p class="tab-desc">App 运行中以 DXL 地址 159 触发；App 损坏时勾选“直接连接 Bootloader”。</p>
+        </div>
+      </div>
+      <div class="ota-form">
+        <div class="field">
+          <label for="otaId">目标 ID</label>
+          <input id="otaId" type="number" min="0" max="252" value="1">
+        </div>
+        <div class="field">
+          <label for="otaBaud">App 波特率</label>
+          <select id="otaBaud"></select>
+        </div>
+        <div class="field">
+          <label for="otaVersion">写入版本号（1–255）</label>
+          <input id="otaVersion" type="number" min="1" max="255" value="1">
+        </div>
+        <div class="field file-field">
+          <label for="otaFile">Release .bin</label>
+          <input id="otaFile" type="file" accept=".bin,application/octet-stream">
+        </div>
+      </div>
+      <div id="otaFileInfo" class="file-name">尚未选择镜像</div>
+      <label class="check-line">
+        <input id="otaNoTrigger" type="checkbox">
+        直接连接 Bootloader（App 已损坏 / 上一次升级中断，发送 DXL 触发不会生效）
+      </label>
+      <div class="warn-box">
+        当前 Bootloader 为单台、无 ID 寻址模式，升级时总线上不要同时连接其它舵机。
+        升级成功后 App 的 Firmware Version 会从描述页更新；控制表/配置页保持不变。
+      </div>
+      <div class="ota-actions">
+        <button id="otaStartBtn" class="btn primary" type="button">开始升级</button>
+        <span id="otaState" class="status-line" style="margin:0">尚未升级</span>
+      </div>
+      <div class="progress-compact">
+        <div class="progress-head">
+          <span id="otaPhase">等待开始</span>
+          <span id="otaPct"></span>
+        </div>
+        <div class="progress-track"><div id="otaFill"></div></div>
+      </div>
+      <pre id="otaLog" class="log">升级日志会显示在这里。</pre>
+    </div>
+  </section>
+
+  <footer>
+    服务监听 <code>127.0.0.1</code>；页面每 250 ms 读取任务进度。仅通过 TTL 总线操作，
+    不调用 WCH-Link / OpenOCD 烧写。Bootloader 固定 4 Mbps，App 可使用当前 ID 和波特率触发。
+  </footer>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script>
+(function(){
+  "use strict";
+
+  const $ = id => document.getElementById(id);
+  const BAUD_LIST = [
+    [4000000, "4 Mbps"], [1000000, "1 Mbps"], [2000000, "2 Mbps"],
+    [3000000, "3 Mbps"], [115200, "115200"], [57600, "57600"], [9600, "9600"]
+  ];
+  const CUSTOM_DEFS = [
+    {addr:148, size:1, name:"配置落盘结果",
+     hint:"0 未写 / 1 成功 / 2 擦除失败 / 3 写入失败 / 4 回读不符"},
+    {addr:149, size:1, name:"配置重试计数", hint:""},
+    {addr:150, size:1, name:"配置脏标志", hint:"1 表示等待写入 Flash"},
+    {addr:152, size:1, name:"最新配置槽位", hint:""},
+    {addr:153, size:1, name:"下一配置槽位", hint:"20 表示已换页"},
+    {addr:154, size:4, name:"最新配置序号", hint:""},
+    {addr:158, size:1, name:"有效配置记录数", hint:""},
+    {addr:159, size:1, name:"OTA 触发", hint:"读始终为 0；写 1 进入 Bootloader"},
+    {addr:160, size:2, name:"主循环最大间隔", hint:"单位 50 µs"},
+    {addr:162, size:4, name:"编码器 CRC 成功计数", hint:""},
+    {addr:166, size:2, name:"编码器原始角度", hint:""}
+  ];
+  const PHASE_LABEL = {
+    starting:"准备中", trigger:"DXL 触发", wait:"等待 Bootloader",
+    erase:"擦除 App 区", send:"发送 App", verify:"校验 CRC",
+    end:"提交描述页", reboot:"重启 App", done:"完成", error:"失败"
+  };
+  const RESULT_TEXT = {
+    0:"尚未写入", 1:"成功", 2:"擦除失败", 3:"写入失败", 4:"回读不符"
+  };
+  const S = {
+    devices: [],
+    selected: null,
+    scanning: false,
+    otaRunning: false,
+    scanTimer: null,
+    otaTimer: null,
+    keepSelection: null,
+    customData: null,
+    imageBytes: null,
+    imageName: "",
+    imageSize: 0,
+    versionTouched: false,
+    toastTimer: null
+  };
+
+  function fmtBaud(b){
+    for (const item of BAUD_LIST) if (item[0] === b) return item[1];
+    return String(b || "—");
+  }
+  function fmtBytes(n){
+    if (n < 1024) return n + " B";
+    return (n / 1024).toFixed(1) + " KB";
+  }
+  function parseNum(text){
+    const t = String(text || "").trim();
+    if (!t) throw new Error("请输入数值");
+    if (/^0x[0-9a-f]+$/i.test(t)) return parseInt(t.slice(2), 16);
+    if (/^[0-9]+$/.test(t)) return parseInt(t, 10);
+    throw new Error("数值格式无效（支持十进制或 0x 十六进制）");
+  }
+  function selectedKey(d){
+    return d ? (d.id + ":" + d.baud) : "";
+  }
+  function notify(msg, kind){
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast" + (kind ? " " + kind : "");
+    el.hidden = false;
+    clearTimeout(S.toastTimer);
+    S.toastTimer = setTimeout(function(){ el.hidden = true; }, 4200);
+  }
+  async function fetchJSON(url, options){
+    let res;
+    try {
+      res = await fetch(url, options);
+    } catch(e) {
+      throw new Error("无法连接本机服务：" + e.message);
+    }
+    let data = null;
+    try { data = await res.json(); } catch(e) {}
+    if (!res.ok || (data && data.ok === false)) {
+      throw new Error((data && data.error) || ("HTTP " + res.status));
+    }
+    return data;
+  }
+  function postJSON(url, body){
+    return fetchJSON(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body || {})
+    });
+  }
+
+  function buildBauds(){
+    const box = $("baudChecks");
+    for (const [value, label] of BAUD_LIST) {
+      const lab = document.createElement("label");
+      lab.className = "check-chip";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = value;
+      cb.checked = (value === 4000000);
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(label));
+      box.appendChild(lab);
+    }
+    const sel = $("otaBaud");
+    for (const [value, label] of BAUD_LIST) {
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label;
+      if (value === 4000000) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  function buildCustomRows(){
+    const body = $("customBody");
+    for (const def of CUSTOM_DEFS) {
+      const tr = document.createElement("tr");
+      const tdA = document.createElement("td");
+      tdA.className = "value-cell";
+      tdA.textContent = "0x" + def.addr.toString(16).toUpperCase().padStart(2, "0");
+      const tdN = document.createElement("td");
+      tdN.textContent = def.name;
+      const tdS = document.createElement("td");
+      tdS.textContent = def.size;
+      const tdV = document.createElement("td");
+      tdV.className = "value-cell";
+      tdV.dataset.addr = def.addr;
+      tdV.dataset.size = def.size;
+      tdV.textContent = "—";
+      const tdH = document.createElement("td");
+      tdH.textContent = def.hint;
+      tr.append(tdA, tdN, tdS, tdV, tdH);
+      body.appendChild(tr);
+    }
+  }
+
+  function customDecode(def, value){
+    if (value === null) return "";
+    if (def.addr === 148) return RESULT_TEXT[value] || "未知状态";
+    if (def.addr === 150) return value ? "是：等待落盘" : "否";
+    if (def.addr === 153) return value >= 20 ? "20 / 满页换页" : "槽位 " + value;
+    if (def.addr === 159) return "";
+    if (def.addr === 152) return "槽位 " + value;
+    if (def.addr === 158) return value + " 条";
+    if (def.addr === 160) return value + " × 50 µs";
+    return "";
+  }
+
+  function renderCustom(statusText, isError){
+    const tbody = $("customBody");
+    tbody.querySelectorAll("td[data-addr]").forEach(function(td){
+      const addr = Number(td.dataset.addr);
+      const size = Number(td.dataset.size);
+      const def = CUSTOM_DEFS.find(d => d.addr === addr);
+      const hintTd = td.nextElementSibling;
+      if (!S.customData) {
+        td.textContent = "—";
+        if (hintTd) hintTd.textContent = def.hint;
+        return;
+      }
+      let value = null;
+      const off = addr - 148;
+      if (off >= 0 && off + size <= S.customData.length) {
+        value = 0;
+        for (let i = 0; i < size; i++) value += S.customData[off + i] * Math.pow(256, i);
+      }
+      if (value === null) {
+        td.textContent = "—";
+        if (hintTd) hintTd.textContent = def.hint;
+      } else {
+        const hex = "0x" + value.toString(16).toUpperCase();
+        td.textContent = hex + " (" + value + ")";
+        td.title = customDecode(def, value);
+        if (hintTd) {
+          const decoded = customDecode(def, value);
+          hintTd.textContent = def.hint + (decoded ? (def.hint ? "；" : "") + decoded : "");
+        }
+      }
+    });
+    const el = $("customStatus");
+    el.textContent = statusText;
+    el.className = "status-line" + (isError ? " error" : (S.customData ? " ok" : ""));
+  }
+
+  function selectedDevice(){
+    return S.selected;
+  }
+  function updateCustomStatusIdle(){
+    if (!S.selected) {
+      renderCustom("请先扫描并选择设备。", false);
+    } else if (!S.customData) {
+      renderCustom("设备 " + S.selected.id + " @ " + fmtBaud(S.selected.baud) + "，点击“读取”。", false);
+    }
+  }
+
+  function renderDevices(){
+    const body = $("deviceBody");
+    body.replaceChildren();
+    const empty = $("deviceEmpty");
+    const sorted = S.devices.slice().sort(function(a, b){
+      return (b.baud - a.baud) || (a.id - b.id);
+    });
+    $("deviceCount").textContent = S.devices.length + " 台";
+    for (const d of sorted) {
+      const tr = document.createElement("tr");
+      tr.className = "device-row" + (S.selected && selectedKey(d) === selectedKey(S.selected) ? " selected" : "");
+      const vals = [
+        String(d.id),
+        fmtBaud(d.baud),
+        d.model_name || "—",
+        String(d.model_info),
+      ];
+      for (const v of vals) {
+        const td = document.createElement("td");
+        td.textContent = v;
+        tr.appendChild(td);
+      }
+      const tdFw = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = "fw-badge";
+      badge.textContent = String(d.firmware_version);
+      tdFw.appendChild(badge);
+      tr.appendChild(tdFw);
+      tr.tabIndex = 0;
+      tr.addEventListener("click", function(){ selectDevice(d); });
+      tr.addEventListener("keydown", function(ev){
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectDevice(d); }
+      });
+      body.appendChild(tr);
+    }
+    if (sorted.length) {
+      empty.hidden = true;
+    } else {
+      empty.textContent = "没有扫描到设备。确认 TTL 接线、供电和波特率；App 损坏时会停在 Bootloader，可直接到升级页勾选“直接连接 Bootloader”。";
+      empty.hidden = false;
+    }
+  }
+
+  function renderInfo(){
+    const d = S.selected;
+    if (!d) {
+      $("infoEmpty").hidden = false;
+      $("infoCard").hidden = true;
+      $("infoTag").textContent = "";
+      return;
+    }
+    $("infoEmpty").hidden = true;
+    $("infoCard").hidden = false;
+    $("infoTag").textContent = "ID " + d.id + " · " + fmtBaud(d.baud);
+    $("infoFw").textContent = String(d.firmware_version);
+    $("infoModel").textContent = d.model_name || "—";
+    $("infoModelNumber").textContent = String(d.model_number);
+    $("infoModelInfo").textContent = String(d.model_info);
+    $("infoId").textContent = String(d.id);
+    $("infoBaud").textContent = fmtBaud(d.baud);
+    $("infoBaudIndex").textContent = String(d.baud_index);
+  }
+
+  function syncOtaTarget(){
+    const d = S.selected;
+    if (!d) return;
+    $("otaId").value = d.id;
+    $("otaBaud").value = String(d.baud);
+    if (!S.versionTouched) {
+      $("otaVersion").value = Math.min(255, Math.max(1, d.firmware_version + 1));
+    }
+  }
+
+  function selectDevice(d, keepVersion){
+    S.selected = Object.assign({}, d);
+    S.customData = null;
+    S.versionTouched = false;
+    renderDevices();
+    renderInfo();
+    syncOtaTarget();
+    renderCustom("设备 " + d.id + " @ " + fmtBaud(d.baud) + "，点击“读取”。", false);
+    updateBusy();
+  }
+
+  function updateBusy(){
+    const busy = S.scanning || S.otaRunning;
+    const hasDev = !!S.selected;
+    $("scanBtn").disabled = busy;
+    $("cancelScanBtn").disabled = !S.scanning;
+    $("portSel").disabled = busy;
+    $("refreshPortsBtn").disabled = busy;
+    $("idStart").disabled = busy;
+    $("idEnd").disabled = busy;
+    $("baudChecks").querySelectorAll("input").forEach(c => { c.disabled = busy; });
+    $("readCustomBtn").disabled = busy || !hasDev;
+    $("rawReadBtn").disabled = busy || !hasDev;
+    $("rawWriteBtn").disabled = busy || !hasDev;
+    $("otaStartBtn").disabled = busy;
+    $("otaId").disabled = S.otaRunning;
+    $("otaBaud").disabled = S.otaRunning;
+    $("otaVersion").disabled = S.otaRunning;
+    $("otaFile").disabled = S.otaRunning;
+    $("otaNoTrigger").disabled = S.otaRunning;
+  }
+
+  function scanUI(s){
+    const running = !!s.running;
+    const total = Number(s.total || 0);
+    const done = Number(s.done || 0);
+    const pct = total ? Math.min(100, Math.floor(100 * done / total)) : 0;
+    $("scanFill").style.width = pct + "%";
+    $("scanPct").textContent = total ? (done + "/" + total) : "";
+    const phase = s.phase || "idle";
+    if (phase === "starting") {
+      $("scanStatus").textContent = "准备扫描 ...";
+    } else if (phase === "scanning") {
+      $("scanStatus").textContent = "正在扫描 " + fmtBaud(s.current_baud) + " · ID " + s.current_id;
+    } else if (phase === "done") {
+      $("scanStatus").textContent = "扫描完成，发现 " + (s.devices || []).length + " 台";
+    } else if (phase === "cancelled") {
+      $("scanStatus").textContent = "已取消，保留 " + (s.devices || []).length + " 台";
+    } else if (phase === "error") {
+      $("scanStatus").textContent = "扫描错误：" + (s.error || "未知错误");
+    } else {
+      $("scanStatus").textContent = "尚未扫描";
+    }
+    return running;
+  }
+
+  function applyScanState(s){
+    const running = scanUI(s);
+    S.scanning = running;
+    if (Array.isArray(s.devices) && (!running || s.devices.length)) {
+      S.devices = s.devices.slice();
+      const keep = S.keepSelection;
+      S.selected = null;
+      if (keep) {
+        const found = S.devices.find(d => selectedKey(d) === keep);
+        if (found) S.selected = Object.assign({}, found);
+      }
+      if (!S.selected && S.devices.length) S.selected = Object.assign({}, S.devices[0]);
+      S.keepSelection = null;
+      renderDevices();
+      renderInfo();
+      if (S.selected) {
+        S.customData = null;
+        renderCustom("设备 " + S.selected.id + " @ " + fmtBaud(S.selected.baud) + "，点击“读取”。", false);
+        syncOtaTarget();
+      } else {
+        renderCustom("请先扫描并选择设备。", false);
+      }
+    }
+    updateBusy();
+  }
+
+  async function pollScan(){
+    if (!S.scanning) return;
+    try {
+      const s = await fetchJSON("/api/scan");
+      applyScanState(s);
+      if (s.running) {
+        S.scanTimer = setTimeout(pollScan, 250);
+      } else {
+        S.scanning = false;
+        updateBusy();
+        if (s.phase === "error") notify("扫描错误：" + (s.error || ""), "error");
+      }
+    } catch(e) {
+      S.scanning = false;
+      updateBusy();
+      notify(e.message, "error");
+    }
+  }
+
+  async function startScan(){
+    if (S.scanning || S.otaRunning) return;
+    let params;
+    try {
+      const port = $("portSel").value;
+      if (!port) throw new Error("请选择 TTL 串口");
+      const bauds = Array.from($("baudChecks").querySelectorAll("input:checked"))
+        .map(c => Number(c.value));
+      if (!bauds.length) throw new Error("至少勾选一个波特率");
+      const idStart = parseNum($("idStart").value);
+      const idEnd = parseNum($("idEnd").value);
+      if (idStart < 0 || idEnd > 252 || idStart > idEnd) {
+        throw new Error("ID 范围必须在 0..252 之间");
+      }
+      params = {port: port, bauds: bauds, id_start: idStart, id_end: idEnd};
+      S.keepSelection = S.selected ? selectedKey(S.selected) : null;
+      S.scanning = true;
+      S.devices = [];
+      S.selected = null;
+      S.customData = null;
+      S.scanTimer = null;
+      renderDevices();
+      renderInfo();
+      renderCustom("扫描中 ...", false);
+      $("scanStatus").textContent = "准备扫描 ...";
+      $("scanFill").style.width = "0%";
+      $("scanPct").textContent = "";
+      updateBusy();
+      const s = await postJSON("/api/scan", params);
+      applyScanState(s);
+      S.scanTimer = setTimeout(pollScan, 200);
+    } catch(e) {
+      S.scanning = false;
+      updateBusy();
+      notify(e.message, "error");
+    }
+  }
+
+  async function cancelScan(){
+    try {
+      await postJSON("/api/scan/cancel", {});
+      notify("正在取消扫描 ...");
+    } catch(e) {
+      notify(e.message, "error");
+    }
+  }
+
+  async function readCustom(){
+    if (!S.selected) return;
+    const d = S.selected;
+    renderCustom("正在读取 " + d.id + " @ " + fmtBaud(d.baud) + " ...", false);
+    $("readCustomBtn").disabled = true;
+    try {
+      const res = await postJSON("/api/custom/read", {port:$("portSel").value, id:d.id, baud:d.baud});
+      S.customData = res.data;
+      renderCustom("已读取 20 字节（地址 148–167）。", false);
+    } catch(e) {
+      S.customData = null;
+      renderCustom("读取失败：" + e.message, true);
+      notify(e.message, "error");
+    } finally {
+      updateBusy();
+    }
+  }
+
+  function rawParams(){
+    if (!S.selected) throw new Error("请先选择设备");
+    const addr = parseNum($("rawAddr").value);
+    const size = Number($("rawSize").value);
+    if (addr < 0 || addr > 255) throw new Error("地址必须在 0..255");
+    if (![1,2,4].includes(size)) throw new Error("长度只能是 1/2/4 字节");
+    return {addr: addr, size: size};
+  }
+
+  async function rawRead(){
+    try {
+      const {addr, size} = rawParams();
+      const d = S.selected;
+      $("rawResult").textContent = "读取中 ...";
+      const res = await postJSON("/api/raw/read", {port:$("portSel").value, id:d.id, baud:d.baud, address:addr, size:size});
+      $("rawResult").textContent =
+        "地址 " + addr + " (0x" + addr.toString(16).toUpperCase() + ") · " + size + " 字节\n" +
+        "原始字节: " + res.hex + "\n" +
+        "无符号值: " + res.value + " (0x" + res.value.toString(16).toUpperCase() + ")";
+      notify("读取成功", "ok");
+    } catch(e) {
+      $("rawResult").textContent = "读取失败：" + e.message;
+      notify(e.message, "error");
+    }
+  }
+
+  async function rawWrite(){
+    try {
+      const {addr, size} = rawParams();
+      const value = parseNum($("rawValue").value);
+      if (value < 0 || value >= Math.pow(256, size)) throw new Error("数值超出 " + size + " 字节范围");
+      if (addr === 159) throw new Error("地址 159 会触发 OTA，请在“固件升级”页操作");
+      const d = S.selected;
+      $("rawResult").textContent = "写入中 ...";
+      const res = await postJSON("/api/raw/write", {port:$("portSel").value, id:d.id, baud:d.baud, address:addr, size:size, value:value});
+      $("rawResult").textContent =
+        "写入成功：地址 " + addr + " (0x" + addr.toString(16).toUpperCase() + ")，长度 " + size + "，值 " + value;
+      if (res.note) {
+        $("rawResult").textContent += "\n" + res.note;
+        notify(res.note, "ok");
+      } else {
+        notify("写入成功", "ok");
+      }
+      if (addr === 7 || addr === 8) {
+        S.versionTouched = true;
+        notify("设备 ID/波特率可能已变化，请重新扫描", "ok");
+      }
+    } catch(e) {
+      $("rawResult").textContent = "写入失败：" + e.message;
+      notify(e.message, "error");
+    }
+  }
+
+  function bytesToBase64(bytes){
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function renderOta(s){
+    const phase = s.phase || "idle";
+    const running = !!s.running;
+    const label = PHASE_LABEL[phase] || phase;
+    const pct = Math.max(0, Math.min(100, Number(s.percent || 0)));
+    $("otaFill").style.width = pct + "%";
+    $("otaPct").textContent = running ? (pct + "%") : (phase === "done" ? "100%" : "");
+    $("otaPhase").textContent = label;
+    const log = $("otaLog");
+    if (Array.isArray(s.log) && s.log.length) {
+      const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 6;
+      log.textContent = s.log.join("\n");
+      if (atBottom) log.scrollTop = log.scrollHeight;
+    }
+    if (phase === "done") {
+      $("otaState").textContent = "升级完成";
+      $("otaState").className = "status-line ok";
+      $("otaState").style.margin = "0";
+    } else if (phase === "error") {
+      $("otaState").textContent = "失败：" + (s.error || "未知错误");
+      $("otaState").className = "status-line error";
+      $("otaState").style.margin = "0";
+    } else if (running) {
+      $("otaState").textContent = "升级中 ...";
+      $("otaState").className = "status-line";
+      $("otaState").style.margin = "0";
+    }
+    return running;
+  }
+
+  function applyPostInfo(info){
+    if (!info) return;
+    let found = false;
+    S.devices = S.devices.map(function(d){
+      if (d.id === info.id && d.baud === info.baud) {
+        found = true;
+        return Object.assign({}, info);
+      }
+      return d;
+    });
+    if (!found) S.devices.push(Object.assign({}, info));
+    S.selected = Object.assign({}, info);
+    S.customData = null;
+    S.versionTouched = false;
+    renderDevices();
+    renderInfo();
+    syncOtaTarget();
+    updateBusy();
+  }
+
+  async function pollOta(){
+    if (!S.otaRunning) return;
+    try {
+      const s = await fetchJSON("/api/ota");
+      renderOta(s);
+      if (s.running) {
+        S.otaTimer = setTimeout(pollOta, 250);
+      } else {
+        S.otaRunning = false;
+        updateBusy();
+        if (s.post_info) applyPostInfo(s.post_info);
+        if (s.phase === "done") notify("升级完成", "ok");
+        else if (s.phase === "error") notify("升级失败：" + (s.error || ""), "error");
+      }
+    } catch(e) {
+      S.otaRunning = false;
+      updateBusy();
+      notify(e.message, "error");
+    }
+  }
+
+  async function startOta(){
+    if (S.scanning || S.otaRunning) return;
+    if (!S.imageBytes) { notify("请先选择 Release .bin", "error"); return; }
+    let id, baud, version;
+    try {
+      id = parseNum($("otaId").value);
+      baud = Number($("otaBaud").value);
+      version = parseNum($("otaVersion").value);
+      if (id < 0 || id > 252) throw new Error("目标 ID 必须在 0..252");
+      if (!(version >= 1 && version <= 255)) throw new Error("版本号必须是 1..255");
+    } catch(e) {
+      notify(e.message, "error");
+      return;
+    }
+    S.otaRunning = true;
+    S.otaTimer = null;
+    $("otaLog").textContent = "";
+    $("otaFill").style.width = "0%";
+    $("otaPct").textContent = "";
+    $("otaPhase").textContent = "准备中";
+    $("otaState").textContent = "升级中 ...";
+    $("otaState").className = "status-line";
+    $("otaState").style.margin = "0";
+    updateBusy();
+    try {
+      const s = await postJSON("/api/ota", {
+        port: $("portSel").value,
+        id: id,
+        baud: baud,
+        version: version,
+        no_trigger: $("otaNoTrigger").checked,
+        image_b64: bytesToBase64(S.imageBytes)
+      });
+      renderOta(s);
+      S.otaTimer = setTimeout(pollOta, 200);
+    } catch(e) {
+      S.otaRunning = false;
+      updateBusy();
+      notify(e.message, "error");
+    }
+  }
+
+  async function refreshPorts(){
+    let data;
+    try {
+      data = await fetchJSON("/api/ports");
+    } catch(e) {
+      notify(e.message, "error");
+      return;
+    }
+    const sel = $("portSel");
+    const previous = sel.value;
+    sel.replaceChildren();
+    if (!data.ports.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "未发现串口";
+      sel.appendChild(opt);
+      notify("未发现串口，请检查 TTL 接线", "error");
+      return;
+    }
+    for (const p of data.ports) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      sel.appendChild(opt);
+    }
+    if (previous && data.ports.some(p => p.id === previous)) {
+      sel.value = previous;
+    } else {
+      const preferred = data.ports.find(p => /ch343|single.serial|1a86/i.test(p.name)) || data.ports[0];
+      sel.value = preferred.id;
+    }
+    updateBusy();
+  }
+
+  async function loadInitialState(){
+    try {
+      const s = await fetchJSON("/api/scan");
+      if (s.phase !== "idle") {
+        applyScanState(s);
+        if (s.running) S.scanTimer = setTimeout(pollScan, 250);
+      }
+    } catch(e) {}
+    try {
+      const o = await fetchJSON("/api/ota");
+      if (o.phase !== "idle") {
+        renderOta(o);
+        if (o.running) {
+          S.otaRunning = true;
+          $("otaState").textContent = "升级中 ...";
+          updateBusy();
+          S.otaTimer = setTimeout(pollOta, 250);
+        } else if (o.phase === "done") {
+          $("otaState").textContent = "上次升级完成";
+          $("otaState").className = "status-line ok";
+          $("otaState").style.margin = "0";
+        }
+      }
+    } catch(e) {}
+  }
+
+  function bind(){
+    $("refreshPortsBtn").addEventListener("click", refreshPorts);
+    $("scanBtn").addEventListener("click", startScan);
+    $("cancelScanBtn").addEventListener("click", cancelScan);
+    $("readCustomBtn").addEventListener("click", readCustom);
+    $("rawReadBtn").addEventListener("click", rawRead);
+    $("rawWriteBtn").addEventListener("click", rawWrite);
+    $("otaStartBtn").addEventListener("click", startOta);
+    $("otaVersion").addEventListener("input", function(){ S.versionTouched = true; });
+    $("otaFile").addEventListener("change", async function(ev){
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) {
+        S.imageBytes = null; S.imageName = ""; S.imageSize = 0;
+        $("otaFileInfo").textContent = "尚未选择镜像";
+        return;
+      }
+      try {
+        const buf = await f.arrayBuffer();
+        S.imageBytes = new Uint8Array(buf);
+        S.imageName = f.name;
+        S.imageSize = S.imageBytes.length;
+        $("otaFileInfo").textContent = S.imageName + " · " + fmtBytes(S.imageSize);
+      } catch(e) {
+        S.imageBytes = null;
+        $("otaFileInfo").textContent = "读取文件失败：" + e.message;
+        notify("读取文件失败", "error");
+      }
+    });
+    document.querySelectorAll(".tab-btn").forEach(function(btn){
+      btn.addEventListener("click", function(){
+        document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-panel").forEach(function(p){
+          p.classList.toggle("active", p.id === "tab-" + btn.dataset.tab);
+        });
+      });
+    });
+  }
+
+  buildBauds();
+  buildCustomRows();
+  bind();
+  renderDevices();
+  renderInfo();
+  renderCustom("请先扫描并选择设备。", false);
+  updateBusy();
+  refreshPorts().then(loadInitialState);
+})();
+</script>
+</body>
+</html>

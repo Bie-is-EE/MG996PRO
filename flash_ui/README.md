@@ -1,0 +1,116 @@
+# MG996Pro 烧录上位机
+
+独立的浏览器式 TTL 总线工具，Python 标准库 HTTP 服务 + pyserial。
+用于 Release 固件的扫描、基本信息查看、MG996Pro 自定义寄存器读取、
+原始地址读写和单台 TTL OTA 升级。
+
+它**不调用 WCH-Link / OpenOCD**；WCH-Link 一次性烧录合并 HEX 仍使用
+`scripts/debug.sh` 或 WCH-LinkUtility。
+
+## 1. 运行
+
+需要 Python 3.9+ 和 `pyserial`：
+
+```bash
+python3 -m pip install -r flash_ui/requirements.txt
+
+# 前台运行（默认 8082）
+python3 flash_ui/flash_server.py --port 8082
+
+# 或后台运行
+bash flash_ui/start.sh 8082
+```
+
+浏览器打开 `http://127.0.0.1:8082`。服务只监听 `127.0.0.1`。
+
+Windows 上安装 Python 和 pyserial 后，可直接运行 `flash_ui\start.bat`
+（或 `python flash_ui\flash_server.py --port 8082`）；启动后会自动打开浏览器。
+当前未提供打包好的 exe。
+
+Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
+运行本工具或 Dynamixel Wizard 时，不要同时打开同一个串口。
+
+## 2. 功能
+
+### 2.1 扫描与基本信息
+
+- 选择 TTL 串口，勾选一个或多个波特率，设置 ID 范围后扫描。
+- 逐 ID 发送 DXL Protocol 2.0 READ（地址 0，长度 9）；
+  不会写入 EEPROM 或触发动作。默认只勾选 4 Mbps，可手动勾选其它波特率。
+- 列表显示：ID、波特率、型号、Model Info、**Firmware Version**。
+- 基本信息区显示：型号、Model Number、Model Information、ID、波特率、
+  波特率索引和醒目的 **Firmware Version**。
+- `Firmware Version(6)` 来自 App 启动时读取的 OTA 描述页 `app_version`；
+  用 OTA 安装版本 2 后，界面显示 2。描述页无效时才退回编译值 1。
+
+### 2.2 自定义寄存器
+
+一次读取地址 148–167 共 20 字节，并解析：
+
+| 地址 | 名称 |
+|---:|---|
+| 148 | 配置落盘结果 |
+| 149 | 配置重试计数 |
+| 150 | 配置脏标志 |
+| 152 | 最新配置槽位 |
+| 153 | 下一配置槽位 |
+| 154–157 | 最新配置序号 |
+| 158 | 有效配置记录数 |
+| 159 | OTA 触发（读 0；写 1 进入 Bootloader） |
+| 160–161 | 主循环最大间隔 |
+| 162–165 | 编码器 CRC 成功计数 |
+| 166–167 | 编码器原始角度 |
+
+这些寄存器除 159 外均为只读诊断。设置标准控制表请使用“原始地址”页。
+
+### 2.3 原始地址读写
+
+- 地址 0–255，长度 1/2/4 字节，支持十进制和 `0x` 十六进制输入。
+- 写 EEPROM 区（地址 < 64）前，工具会读取 Torque Enable(64)；
+  扭矩未关闭时拒绝写入。
+- 地址 159 被禁止直接写，必须从“固件升级”页触发，避免误入 Bootloader。
+- 修改 ID/波特率后设备地址会变化，需要重新扫描。
+
+### 2.4 固件升级
+
+选择 Release `.bin` 和版本号（1–255）后开始。流程：
+
+1. App 运行中默认先用 DXL 写地址 159=1 触发 Bootloader；
+2. Bootloader 固定 4 Mbps 接收，后台显示擦除、发送、校验、重启进度和日志；
+3. 升级成功后重新读取设备信息，界面立即显示新的 Firmware Version。
+
+如果 App 已损坏或上一次升级中断，勾选“直接连接 Bootloader”跳过 DXL 触发。
+
+**限制：** 当前 Bootloader 为单台升级、无 ID 寻址。升级时总线上只连接目标舵机；
+多台扫描/控制表读取不受此限制。Bootloader 自身仍只能用 WCH-Link 更新。
+
+## 3. 页面/文件
+
+- `flash_server.py`：HTTP API、任务锁、扫描/OTA 后台线程
+- `flash_core.py`：DXL 扫描、寄存器读写、OTA 调用
+- `page.html`：内嵌 CSS/JS 的离线页面
+- `scripts/ota.py`：OTA Bootloader 协议（命令行和本工具共用）
+
+主要 API：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/ports` | 枚举串口 |
+| POST | `/api/scan` | 开始扫描 |
+| GET | `/api/scan` | 扫描状态/结果 |
+| POST | `/api/scan/cancel` | 取消扫描 |
+| POST | `/api/info` | 读取基本信息 |
+| POST | `/api/custom/read` | 读取 148–167 |
+| POST | `/api/raw/read` | 原始地址读取 |
+| POST | `/api/raw/write` | 原始地址写入 |
+| POST | `/api/ota` | 开始单台 OTA |
+| GET | `/api/ota` | OTA 状态/进度/日志 |
+
+## 4. 说明
+
+- 只支持 Protocol 2.0 设备；扫描不写控制表。
+- 页面默认使用 4 Mbps；扫描所有波特率/完整 ID 范围时耗时较长，可取消。
+- 没有 A/B 自动回退；OTA 失败后用“直接连接 Bootloader”重发。
+- 版本号范围 1–255，因为 DXL `Firmware Version(6)` 是单字节。
+
+测试步骤见 [`../tests/flash_ui_test_plan.md`](../tests/flash_ui_test_plan.md)。

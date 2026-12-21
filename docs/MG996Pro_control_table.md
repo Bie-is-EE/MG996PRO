@@ -7,7 +7,7 @@ XL330-M288 的控制表进行调试。
 - Model Number(0) = 1200：沿用 XL330-M288 的型号编号，让 Wizard 自动套用其控制表；
   这不是 MG996Pro 的独立型号编号
 - Model Information(2) = 996：MG996Pro 项目标识
-- Firmware Version(6) = 1
+  - Firmware Version(6) = OTA 描述页的 app_version（默认 1，范围 1~255）
 - Protocol Type(13) = 2：仅支持 Protocol 2.0
 
 参考基准：[ROBOTIS XL330-M288 e-Manual](https://emanual.robotis.com/docs/en/dxl/x/xl330-m288/)
@@ -43,7 +43,7 @@ XL330-M288 的控制表进行调试。
 |---:|---:|---|---|---|---|---|
 | 0 | 2 | Model Number **E** | R | 1,200 | - | - |
 | 2 | 4 | Model Information **E** | R | - | - | - |
-| 6 | 1 | Firmware Version **E** | R | - | - | - |
+  | 6 | 1 | Firmware Version **E** | R | 描述页版本 | 1~255 | - |
 | 7 | 1 | ID **E** | RW | 1 | 0 ~ 252 | - |
 | 8 | 1 | Baud Rate **E** | RW | 1 | 0 ~ 6 | - |
 | 9 | 1 | Return Delay Time **E** | RW | 250 | 0 ~ 254 | 2  [μsec ] |
@@ -117,7 +117,7 @@ XL330-M288 的控制表进行调试。
 | 寄存器 | XL330-M288 初值 | MG996Pro 初值 | 原因 |
 |---|---:|---:|---|
 | `Model Information(2)` | - | **996** | MG996Pro 项目标识 |
-| `Firmware Version(6)` | - | **1** | 项目固件版本号 |
+  | `Firmware Version(6)` | - | **描述页版本（默认 1）** | 显示当前 OTA 安装的 App 版本 |
 | `Baud Rate(8)` | 1 (57600) | **6 (4 Mbps)** | 项目要求 4 Mbps |
 | `Max Voltage Limit(32)` | 70 (7.0 V) | **85 (8.5 V)** | 硬件供电 6~8.5 V |
 | `Min Voltage Limit(34)` | 35 (3.5 V) | **60 (6.0 V)** | 硬件供电 6~8.5 V |
