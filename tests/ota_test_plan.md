@@ -1,0 +1,100 @@
+# Bootloader / TTL OTA 测试计划
+
+适用范围：Release App + 8 KB Bootloader，`scripts/ota.py`，串口 `MG996PRO_PORT`。
+Debug 构建不参与 OTA。
+
+## 前提
+
+- 已执行 `make -C firmware MODE=release`
+- 已通过 WCH-Link 烧录 `firmware/build/bootloader/bootloader.elf`
+- 设备当前运行 Release App（或停在 Bootloader）
+- TTL 串口空闲，无 Wizard / 上位机占用
+
+## 自动回归
+
+```bash
+export MG996PRO_PORT=/dev/serial/by-id/...
+python3 tests/ct_test.py
+```
+
+要求 312 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
+`0x2100` 后全部控制、DXL、配置日志和重启流程正常。
+
+## Bootloader 握手
+
+1. App 正常运行，执行 DXL 写地址 159=1；或先烧 Bootloader、App 无效时直接上电。
+2. 以 4 Mbps 发送 HELLO。
+3. 检查返回：protocol=1、hw_id=996、max_app_size=52992。
+
+
+## 正常 OTA
+
+```bash
+python3 scripts/ota.py \
+  --port "$MG996PRO_PORT" \
+  --image firmware/build/release/firmware_release.bin --version 2
+```
+
+检查：
+
+- App 应答 DXL 触发 err=0
+- Bootloader HELLO app_valid=1（App 有效、由触发进入）
+- 发送 142 页（36,148 B）完成
+- 设备自动重启，DXL PING/READ 正常，Torque=0
+- 约 2.8 s（本机实测）
+- 触发、收发、CRC、描述页提交全流程无超时
+
+## CRC 错误拒绝
+
+- 让 App 触发进入 Bootloader
+- BEGIN 使用错误的 app_crc32（正确值 xor 1）
+- 发送完整 142 页，END 必须返回 `CRC_ERR (8)`
+- 描述页不得变为有效；随后用正确镜像重新 OTA 成功
+
+本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。
+
+## 中断/掉电恢复
+
+模拟方法：
+
+```bash
+timeout -s KILL 1.2 python3 scripts/ota.py \
+  --port "$MG996PRO_PORT" \
+  --image firmware/build/release/firmware_release.bin --version 4
+scripts/debug.sh reset
+```
+
+检查：
+
+- 中断后 App 描述页无效
+- 复位后 Bootloader 仍在线，HELLO app_valid=0
+- `--no-trigger` 从头重刷可完成
+- 设备重启后 App 正常运行
+
+本机实测通过。
+
+## 自定义 App 波特率触发
+
+1. App 运行时写 `Baud Rate(8)=3`，切到 1 Mbps。
+2. 执行 `scripts/ota.py --app-baud 1000000 ...`。
+3. App 应在 1 Mbps 收到触发并复位；Bootloader 仍固定 4 Mbps 接收。
+4. 升级完成后 App 应继续按配置页恢复到 1 Mbps；测试结束恢复 4 Mbps。
+
+本机实测通过。
+
+## 配置页保持
+
+1. Torque=0，写 `MovingThreshold(24)=321`，等落盘完成。
+2. 执行一次 App 触发的 OTA。
+3. 重启后读 `MovingThreshold(24)` 仍为 321；ID/模式保持。
+4. 测试结束后恢复默认 13。
+
+本机实测通过。
+
+## 保护边界（后续可补自动化）
+
+- 错误 hw_id 的 BEGIN：返回 `BAD_HW (5)`，不擦 Flash
+- app_size 超过 52,992：返回 `BAD_SIZE (4)`
+- DATA offset 非 256 对齐：返回 `BAD_OFFSET (6)`
+- 重发上一页 DATA：返回 OK，不重复编程 Flash
+- 描述页 app CRC 不符时上电：Bootloader 不跳 App，停留 OTA

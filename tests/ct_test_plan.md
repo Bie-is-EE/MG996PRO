@@ -7,7 +7,7 @@
 
 ## 1. 环境与前提
 
-- 固件：`release`
+- 固件：`release`（Bootloader 安装在 0x0000，App 在 0x2100；本测试只通过 DXL 验证 App）
 - 设备：ID=1，总线 4 Mbps，CH343 串口（用 `MG996PRO_PORT` 指定，默认 `/dev/ttyUSB0`）
 - 上位机（MG996Pro调试）关闭，不占用串口；Dynamixel Wizard 不连接
 - 电机修复后轴可自由转动；供电在 6~8.5 V 范围内

@@ -24,6 +24,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 - **三环串级控制**：10 kHz 电流环 → 速度环 → 位置环，带位置积分死区、死区保持、增益归一化和力矩关闭/故障时高阻滑行
 - **完整的测量链**：ADC 连续采样 + DMA 窗口平均、NTC 温度、母线电压、14 位磁编码器和二阶 PLL 测速
 - **Dynamixel Protocol 2.0 从站**（正式版）：按 XL330-M288 控制表实现常用寄存器（含 Profile 轨迹、Homing、限位、Sync/Bulk、Factory Reset 等），Model Number = 1200
+- **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 4 Mbps 轻量裸协议和 WCH 快速页编程写入，CRC32 校验后提交描述页
 - **MG996Pro调试**（`host_ui/`）：Python 标准库 HTTP 服务 + pyserial + 内嵌浏览器页面；支持 Linux / Windows，可打包成 Windows exe；支持实时曲线、参数整定、阶跃测试、带宽扫频、突发采集示波器、总线压测
 - **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
 - **保护**：默认电流限幅 2200 mA、温度保护 70 °C、过流/过温保护；力矩关闭时高阻滑行
@@ -104,8 +105,9 @@ make -C firmware size
 |---|---|---|---|
 | 调试版 | `make -C firmware` | `firmware/build/firmware_debug.{elf,hex,bin}` | 遥测数据流 + `#` 文本命令 |
 | 正式版 | `make -C firmware MODE=release` | `firmware/build/release/firmware_release.{elf,hex,bin}` | Dynamixel 2.0 从站总线 |
+| Bootloader | 随上述构建一起生成 | `firmware/build/bootloader/bootloader.{elf,hex,bin}` | App 升级时临时占用 USART1 |
 
-`firmware/startup_ch32v20x_D6.S` 是工程内副本（已打 HPE 补丁），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必反汇编确认返回指令是 `mret`。
+`firmware/startup_ch32v20x_D6.S` 是 App 的启动文件（工程内副本，已打 HPE 补丁），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必反汇编确认返回指令是 `mret`。Bootloader 使用单独的 `firmware/boot_startup_ch32v20x_D6.S`，把主程序保持在 Machine 模式以便直接跳转到 App；两份启动文件不要合并。
 
 ### 3. 烧写与调试
 
@@ -124,9 +126,10 @@ source scripts/env.sh
 export OPENOCD_BIN=$MG_ROOT/tools/openocd-wch/bin/openocd
 
 scripts/debug.sh flash firmware/build/firmware_debug.elf          # 调试版
-scripts/debug.sh flash firmware/build/release/firmware_release.elf  # 正式版
 scripts/debug.sh gdb   firmware/build/firmware_debug.elf
 ```
+
+正式版不是直接烧到 0 地址运行的：需要先烧 Bootloader，再通过 TTL OTA 写入 `firmware_release.bin`。详见[第 6 节](#6-ttl-ota-升级)和 [docs/OTA.md](docs/OTA.md)。
 
 接线（CH32V20x）：
 
@@ -166,6 +169,33 @@ bash host_ui/start.sh 8081
 只读 Ping / 总线扫描可使用 Dynamixel Wizard 2.0；完整控制表回归测试见
 [tests/ct_test.py](tests/ct_test.py)（需要烧录 release 固件，并通过环境变量
 `MG996PRO_PORT` 指定实际串口，默认 `/dev/ttyUSB0`）。
+
+### 6. TTL OTA 升级
+
+正式版采用 8 KB 常驻 Bootloader + 单 App 槽，App 从 `0x2100` 开始；OTA 不动
+`0x0800F000` 的配置追加日志。App 通过 DXL 写 RAM 地址 `159=1` 触发升级，
+Bootloader 使用 4 Mbps 轻量裸帧协议和 WCH 快速页编程接收 Release App。
+
+```bash
+# 首次安装：WCH-Link 烧 Bootloader；描述页无效时设备会停在 Bootloader
+scripts/debug.sh flash firmware/build/bootloader/bootloader.elf
+python3 scripts/ota.py --port /dev/ttyACM0 --no-trigger \
+    --image firmware/build/release/firmware_release.bin --version 1
+
+# 日常升级：App 运行中，工具先用 DXL 地址 159 触发复位
+python3 scripts/ota.py --port /dev/ttyACM0 \
+    --image firmware/build/release/firmware_release.bin --version 2
+```
+
+限制：
+
+- 单槽、无 A/B；更新中断后需要上位机重新发送，不会自动回退旧 App
+- 仅 Release 支持 OTA；Debug 仍直接烧 `0x00000000`，会覆盖 Bootloader
+- 单台舵机、固定 4 Mbps、无 ID 寻址；无签名/防降级
+- Bootloader 自身更新仍需 WCH-Link
+- 首次安装或部分 OpenOCD 烧写流程可能擦除配置页，正常 OTA 不会
+
+完整布局、描述页格式、协议、恢复流程和限制见 [docs/OTA.md](docs/OTA.md)。
 
 ---
 
@@ -212,6 +242,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 
 - [tests/ct_test_plan.md](tests/ct_test_plan.md)：控制表逐项测试计划（保护动作类本轮跳过）
 - [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
+- [tests/ota_test_plan.md](tests/ota_test_plan.md)：Bootloader/TTL OTA 测试计划
 - [scripts/bus-echo-test.py](scripts/bus-echo-test.py)：TTL 总线回环测试
 - [scripts/sniff-bus.py](scripts/sniff-bus.py)：双串口同时在总线上抓包
 - [scripts/read-serial.py](scripts/read-serial.py)：读取 WCH-Link 虚拟串口日志
@@ -227,6 +258,8 @@ V1.0 之前的原理图不在当前公开仓库中。
 - 默认不启用轨迹插值（Profile Velocity=0）：目标直接生效，运动中大幅修改目标位置可能过冲；需要平滑运动时设置 Profile Velocity/Acceleration
 - 外力将电机拧出保持死区时，可能产生短暂振荡
 - 调试版功能较多，已接近 64 KB Flash 上限
+- 正式版 OTA 为单 App 槽，没有 A/B 自动回退；Bootloader 只能通过 WCH-Link 更新
+- 正式版 OTA 只支持单台舵机、固定 4 Mbps 裸协议；Debug 不参与 OTA
 - 调试版串口遥测看不到 20 kHz PWM 纹波；需要波形细节时使用突发采集
 - Dynamixel 从站实现了 XL330-M288 控制表的寄存器地址，但部分功能语义简化或未实现（如 Drive Mode bit2、Control Table Backup、Fast Sync/Bulk Read、电气冲击检测等），不等同于官方完整固件；详见 [MG996Pro 控制表](docs/MG996Pro_control_table.md) 的“未实现 / 简化功能”
 - MG996Pro调试支持 Linux / Windows（Windows 可打包成 exe），但只支持调试版固件；正式版固件不提供其所需的遥测
@@ -242,6 +275,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 | [host_ui/README.md](host_ui/README.md) | MG996Pro调试功能与使用说明 |
 | [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md) | MG996Pro 控制表、与 XL330-M288 的差异及未实现功能 |
 | [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md) | Dynamixel 2.0 从站实现状态与分步计划 |
+| [docs/OTA.md](docs/OTA.md) | Bootloader 布局、App 描述页、TTL OTA 协议与恢复流程 |
 | [docs/ISR_OPTIMIZATION.md](docs/ISR_OPTIMIZATION.md) | 中断负载优化记录 |
 | [docs/DRIVE_MODE_DEBUG.md](docs/DRIVE_MODE_DEBUG.md) | Drive Mode 抖动问题排查与修复记录 |
 

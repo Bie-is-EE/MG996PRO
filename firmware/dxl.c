@@ -2,6 +2,7 @@
 #include "motor.h"
 #include "ctrl.h"
 #include "prof.h"
+#include "ota.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -168,6 +169,7 @@ typedef struct {
 
 static dxl_cfg_log_t s_cfg_log = { 0u, 0u, 0xFFu, 0u, 0u };
 static volatile uint8_t s_reboot_req = 0u;   /* 1 = REBOOT(0x08) 待执行 */
+static volatile uint8_t s_ota_reboot_req = 0u; /* 1 = 进 Bootloader 的 OTA */
 static volatile uint8_t s_factory_reset_req = 0u; /* 1 = 等配置落盘后自动重启 */
 static volatile uint8_t s_cfg_dirty = 0u;
 /* 最近一次落盘结果: 0=未写过 1=成功 2=擦除失败 3=写入失败
@@ -576,7 +578,7 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
         case 90u: case 91u:              *out = 0u;      return 1u;   /* FF1st */
         case 98u:                        *out = 0u;      return 1u;   /* Bus Watchdog */
         /* 【诊断】148~150: 最近一次落盘结果、重试计数、dirty 标志。 */
-        case 148u:                       *out = s_cfg_result; return 1u;
+          case 148u:                       *out = s_cfg_result; return 1u;
         case 149u:                       *out = s_cfg_retry;  return 1u;
         case 150u:                       *out = s_cfg_dirty;  return 1u;
         /* 【诊断】152~158: 配置追加日志状态。
@@ -588,7 +590,9 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
         case 155u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 8) & 0xFFu); return 1u;
         case 156u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 16) & 0xFFu); return 1u;
         case 157u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 24) & 0xFFu); return 1u;
-        case 158u:                       *out = s_cfg_log.valid_count;           return 1u;
+          case 158u:                       *out = s_cfg_log.valid_count;           return 1u;
+          /* 【OTA】159 = 触发进入 Bootloader；读回恒为 0。 */
+          case OTA_TRIGGER_ADDR:           *out = 0u; return 1u;
         /* 【诊断】160~161: 主循环最大间隔, 单位 50us (2字节小端) */
         case 160u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)(g_loop_max_ticks&0xFF); return 1u; }
         case 161u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)((g_loop_max_ticks>>8)&0xFF); return 1u; }
@@ -1629,6 +1633,16 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
         return DXL_ERR_ACCESS;
     }
 
+    /* 【OTA】写入 159 = 1：先关扭矩，等状态包发出后复位进入 Bootloader。
+     * 地址 159 不是标准寄存器，未写入覆盖层，也不参与 EEPROM 落盘。 */
+    if(addr == OTA_TRIGGER_ADDR)
+    {
+        if(val != 1u) { return DXL_ERR_DATA_LIMIT; }
+        ctrl_set_enable(0u);
+        s_ota_reboot_req = 1u;
+        return 0u;
+    }
+
     /* 手册: Bus Watchdog 超时后, Goal 值(100/102/104/116) 变为只读,
      * 写入返回 Data Range Error。写 Bus Watchdog(98)=0 可清除该状态。 */
     if(g_wd_tripped != 0u)
@@ -2297,6 +2311,23 @@ void dxl_cfg_poll(void)
     {
         if(s_txq_cnt == 0u) { s_reboot_req = 0u; NVIC_SystemReset(); }
         return;
+    }
+
+    /* 【OTA】等状态包和配置落盘完成，再写 BKP 标志并复位。
+     * Bootloader 看到 BKP_DR3/DR4 的 magic 后进入升级模式。 */
+    if(s_ota_reboot_req != 0u)
+    {
+        if(s_txq_cnt != 0u) { return; }
+        if(s_cfg_dirty == 0u)
+        {
+            s_ota_reboot_req = 0u;
+            RCC_APB1PeriphClockCmd(RCC_APB1Periph_PWR | RCC_APB1Periph_BKP, ENABLE);
+            PWR_BackupAccessCmd(ENABLE);
+            BKP_WriteBackupRegister(BKP_DR3, OTA_BKP_MAGIC1);
+            BKP_WriteBackupRegister(BKP_DR4, OTA_BKP_MAGIC2);
+            NVIC_SystemReset();
+        }
+        /* dirty != 0 时继续走下面正常的配置落盘流程。 */
     }
 
     if(s_cfg_dirty != 0u)

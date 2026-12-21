@@ -32,25 +32,27 @@ ifeq ($(MODE),release)
   MODE_DEF := -DAPP_MODE_DEBUG=0
   BUILD    := build/release
   TARGET   := firmware_release
+  LDSCRIPT := app_release.ld
 else
   MODE_DEF := -DAPP_MODE_DEBUG=1
   BUILD    := build
   TARGET   := firmware_debug
+  LDSCRIPT := $(SRC)/Ld/Link.ld
 endif
 
-CFLAGS  := $(COMMON) -Os -ffunction-sections -fdata-sections -fsigned-char \
-           -Wall -g -DCH32V20x_D6 $(MODE_DEF) -MMD -MP $(INCLUDES)
+  CFLAGS  := $(COMMON) -Os -ffunction-sections -fdata-sections -fsigned-char \
+             -Wall -g -DCH32V20x_D6 $(MODE_DEF) -MMD -MP $(INCLUDES)
 ASFLAGS := $(ARCH) $(INCLUDES)
 
-LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
-           --specs=nano.specs --specs=nosys.specs \
-           -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map
+  LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
+             --specs=nano.specs --specs=nosys.specs \
+             -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map
 LDLIBS  := -lc -lm
 
-APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c
-ifeq ($(MODE),release)
-  APP_SRC += dxl.c
-endif
+  APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c
+  ifeq ($(MODE),release)
+    APP_SRC += dxl.c
+  endif
 APP_OBJ := $(addprefix $(BUILD)/,$(APP_SRC:.c=.o))
 
 vpath %.c $(SRC)/Core $(SRC)/Debug $(SRC)/Peripheral/src
@@ -62,11 +64,29 @@ STARTUP_OBJ := $(BUILD)/startup_ch32v20x_D6.o
 
 OBJS := $(STARTUP_OBJ) $(APP_OBJ) $(SDK_OBJ)
 
-.PHONY: all clean size
+# ---- 常驻 Bootloader（固定布局，Release/Debug 共用） ----
+BOOT_BUILD := build/bootloader
+BOOT_TARGET := bootloader
+BOOT_APP_SRC := bootloader.c system_ch32v20x.c
+BOOT_APP_OBJ := $(addprefix $(BOOT_BUILD)/,$(BOOT_APP_SRC:.c=.o))
+BOOT_SDK_OBJ := $(addprefix $(BOOT_BUILD)/sdk/,$(SDK_C:.c=.o))
+BOOT_STARTUP_OBJ := $(BOOT_BUILD)/boot_startup_ch32v20x_D6.o
+BOOT_OBJS := $(BOOT_STARTUP_OBJ) $(BOOT_APP_OBJ) $(BOOT_SDK_OBJ)
+BOOT_LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
+                --specs=nano.specs --specs=nosys.specs \
+                -Tbootloader.ld -Wl,-Map=$(BOOT_BUILD)/$(BOOT_TARGET).map
+BOOT_LDLIBS := -lc -lm
 
-all: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).hex $(BUILD)/$(TARGET).bin
+.PHONY: all clean size boot
 
-$(BUILD)/$(TARGET).elf: $(OBJS)
+all: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).hex $(BUILD)/$(TARGET).bin \
+     $(BOOT_BUILD)/$(BOOT_TARGET).elf $(BOOT_BUILD)/$(BOOT_TARGET).hex \
+     $(BOOT_BUILD)/$(BOOT_TARGET).bin
+
+boot: $(BOOT_BUILD)/$(BOOT_TARGET).elf $(BOOT_BUILD)/$(BOOT_TARGET).hex \
+      $(BOOT_BUILD)/$(BOOT_TARGET).bin
+
+$(BUILD)/$(TARGET).elf: $(OBJS) $(LDSCRIPT)
 	$(CC) $(OBJS) $(LDFLAGS) $(LDLIBS) -o $@
 	$(SIZE) $@
 
@@ -74,6 +94,16 @@ $(BUILD)/$(TARGET).hex: $(BUILD)/$(TARGET).elf
 	$(OBJCOPY) -O ihex $< $@
 
 $(BUILD)/$(TARGET).bin: $(BUILD)/$(TARGET).elf
+	$(OBJCOPY) -O binary $< $@
+
+$(BOOT_BUILD)/$(BOOT_TARGET).elf: $(BOOT_OBJS) bootloader.ld
+	$(CC) $(BOOT_OBJS) $(BOOT_LDFLAGS) $(BOOT_LDLIBS) -o $@
+	$(SIZE) $@
+
+$(BOOT_BUILD)/$(BOOT_TARGET).hex: $(BOOT_BUILD)/$(BOOT_TARGET).elf
+	$(OBJCOPY) -O ihex $< $@
+
+$(BOOT_BUILD)/$(BOOT_TARGET).bin: $(BOOT_BUILD)/$(BOOT_TARGET).elf
 	$(OBJCOPY) -O binary $< $@
 
 $(BUILD)/%.o: %.c
@@ -88,10 +118,22 @@ $(BUILD)/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) -c $(ASFLAGS) $< -o $@
 
-size: $(BUILD)/$(TARGET).elf
-	$(SIZE) $<
+$(BOOT_BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -c $(CFLAGS) $< -o $@
+
+$(BOOT_BUILD)/sdk/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -c $(CFLAGS) $< -o $@
+
+$(BOOT_BUILD)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) -c $(ASFLAGS) $< -o $@
+
+size: $(BUILD)/$(TARGET).elf $(BOOT_BUILD)/$(BOOT_TARGET).elf
+	$(SIZE) $^
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) $(BOOT_BUILD)
 
--include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+-include $(shell find $(BUILD) $(BOOT_BUILD) -name '*.d' 2>/dev/null)
