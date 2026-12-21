@@ -106,6 +106,7 @@ make -C firmware size
 | 调试版 | `make -C firmware` | `firmware/build/firmware_debug.{elf,hex,bin}` | 遥测数据流 + `#` 文本命令 |
 | 正式版 | `make -C firmware MODE=release` | `firmware/build/release/firmware_release.{elf,hex,bin}` | Dynamixel 2.0 从站总线 |
 | Bootloader | 随上述构建一起生成 | `firmware/build/bootloader/bootloader.{elf,hex,bin}` | App 升级时临时占用 USART1 |
+| 合并 HEX | `make -C firmware MODE=release` | `firmware/build/release/bootloader_plus_release.hex` | 首次一次性烧 Bootloader+描述页+Release App |
 
 `firmware/startup_ch32v20x_D6.S` 是 App 的启动文件（工程内副本，已打 HPE 补丁），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必反汇编确认返回指令是 `mret`。Bootloader 使用单独的 `firmware/boot_startup_ch32v20x_D6.S`，把主程序保持在 Machine 模式以便直接跳转到 App；两份启动文件不要合并。
 
@@ -177,10 +178,8 @@ bash host_ui/start.sh 8081
 Bootloader 使用 4 Mbps 轻量裸帧协议和 WCH 快速页编程接收 Release App。
 
 ```bash
-# 首次安装：WCH-Link 烧 Bootloader；描述页无效时设备会停在 Bootloader
-scripts/debug.sh flash firmware/build/bootloader/bootloader.elf
-python3 scripts/ota.py --port /dev/ttyACM0 --no-trigger \
-    --image firmware/build/release/firmware_release.bin --version 1
+# 首次安装：一次性烧 Bootloader + 合法描述页 + Release App
+scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 # 日常升级：App 运行中，工具先用 DXL 地址 159 触发复位
 python3 scripts/ota.py --port /dev/ttyACM0 \

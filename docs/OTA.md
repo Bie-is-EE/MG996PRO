@@ -186,18 +186,26 @@ make -C firmware MODE=release
 
 - `firmware/build/bootloader/bootloader.{elf,hex,bin}`
 - `firmware/build/release/firmware_release.{elf,hex,bin}`（链接地址 `0x2100`，只能通过 Bootloader/OTA 运行）
+- `firmware/build/release/bootloader_plus_release.hex`：Bootloader + 合法描述页 + Release App 的合并 HEX，一次性首次烧录用
+
+合并 HEX 默认使用代码 Flash 的 0-based 地址（0x0000/0x2000/0x2100），
+与 WCH 工具链和 OpenOCD 的 flash bank 一致；WCH-LinkUtility 的 Program Address
+设为 `0x08000000`。合并文件的描述页版本可用 `APP_VERSION` 覆盖：
+
+```bash
+make -C firmware MODE=release APP_VERSION=2
+```
 
 首次安装（会擦除部分或全部 Flash，配置页可能丢失）：
 
 ```bash
-# 1. 用 WCH-Link 烧 Bootloader
-scripts/debug.sh flash firmware/build/bootloader/bootloader.elf
-
-# 2. 此时描述页无效，设备停在 Bootloader，用 TTL 写入 App
-python3 scripts/ota.py \
-  --port /dev/ttyACM0 --no-trigger \
-  --image firmware/build/release/firmware_release.bin --version 1
+# 一次性烧 Bootloader + 描述页 + Release App
+scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 ```
+
+也可以分两步：先烧 `bootloader/bootloader.elf`，再用
+`scripts/ota.py --no-trigger` 写入 App；合并 HEX 只是把这两步预打包，
+不包含 `0x0800F000` 的配置页。
 
 日常升级（App 正在运行）：
 

@@ -27,6 +27,22 @@ python3 tests/ct_test.py
 3. 检查返回：protocol=1、hw_id=996、max_app_size=52992。
 
 
+## 合并 HEX 首次烧录
+
+```bash
+make -C firmware MODE=release
+scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
+```
+
+检查：
+
+- 一次烧录后可正常进入 Release App，DXL PING/READ 正常
+- 文件包含 0x0000 的 Bootloader、0x2000 的描述页和 0x2100 的 App
+- 描述页的 app CRC32 与 `firmware_release.bin` 一致
+- 不包含 0x0800F000 配置页；整片烧录后配置可能恢复默认
+
+本机 OpenOCD 实测通过。
+
 ## 正常 OTA
 
 ```bash

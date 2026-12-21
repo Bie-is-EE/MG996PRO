@@ -16,6 +16,8 @@ CC      := $(CROSS)gcc
 OBJCOPY := $(CROSS)objcopy
 OBJDUMP := $(CROSS)objdump
 SIZE    := $(CROSS)size
+PYTHON  ?= python3
+APP_VERSION ?= 1
 
 # CH32V203F8U6 -> D6 (startup 头注释已确认包含 CH32V203F8)
 STARTUP  := startup_ch32v20x_D6.S
@@ -33,26 +35,28 @@ ifeq ($(MODE),release)
   BUILD    := build/release
   TARGET   := firmware_release
   LDSCRIPT := app_release.ld
+  COMBINED_HEX := $(BUILD)/bootloader_plus_release.hex
 else
   MODE_DEF := -DAPP_MODE_DEBUG=1
   BUILD    := build
   TARGET   := firmware_debug
   LDSCRIPT := $(SRC)/Ld/Link.ld
+  COMBINED_HEX :=
 endif
 
-  CFLAGS  := $(COMMON) -Os -ffunction-sections -fdata-sections -fsigned-char \
-             -Wall -g -DCH32V20x_D6 $(MODE_DEF) -MMD -MP $(INCLUDES)
+CFLAGS  := $(COMMON) -Os -ffunction-sections -fdata-sections -fsigned-char \
+           -Wall -g -DCH32V20x_D6 $(MODE_DEF) -MMD -MP $(INCLUDES)
 ASFLAGS := $(ARCH) $(INCLUDES)
 
-  LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
-             --specs=nano.specs --specs=nosys.specs \
-             -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map
+LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
+           --specs=nano.specs --specs=nosys.specs \
+           -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map
 LDLIBS  := -lc -lm
 
-  APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c
-  ifeq ($(MODE),release)
-    APP_SRC += dxl.c
-  endif
+APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c
+ifeq ($(MODE),release)
+  APP_SRC += dxl.c
+endif
 APP_OBJ := $(addprefix $(BUILD)/,$(APP_SRC:.c=.o))
 
 vpath %.c $(SRC)/Core $(SRC)/Debug $(SRC)/Peripheral/src
@@ -73,18 +77,18 @@ BOOT_SDK_OBJ := $(addprefix $(BOOT_BUILD)/sdk/,$(SDK_C:.c=.o))
 BOOT_STARTUP_OBJ := $(BOOT_BUILD)/boot_startup_ch32v20x_D6.o
 BOOT_OBJS := $(BOOT_STARTUP_OBJ) $(BOOT_APP_OBJ) $(BOOT_SDK_OBJ)
 BOOT_LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
-                --specs=nano.specs --specs=nosys.specs \
-                -Tbootloader.ld -Wl,-Map=$(BOOT_BUILD)/$(BOOT_TARGET).map
+              --specs=nano.specs --specs=nosys.specs \
+              -Tbootloader.ld -Wl,-Map=$(BOOT_BUILD)/$(BOOT_TARGET).map
 BOOT_LDLIBS := -lc -lm
 
-.PHONY: all clean size boot
+.PHONY: all clean size boot force
 
 all: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).hex $(BUILD)/$(TARGET).bin \
      $(BOOT_BUILD)/$(BOOT_TARGET).elf $(BOOT_BUILD)/$(BOOT_TARGET).hex \
-     $(BOOT_BUILD)/$(BOOT_TARGET).bin
+     $(BOOT_BUILD)/$(BOOT_TARGET).bin $(COMBINED_HEX)
 
 boot: $(BOOT_BUILD)/$(BOOT_TARGET).elf $(BOOT_BUILD)/$(BOOT_TARGET).hex \
-      $(BOOT_BUILD)/$(BOOT_TARGET).bin
+    $(BOOT_BUILD)/$(BOOT_TARGET).bin
 
 $(BUILD)/$(TARGET).elf: $(OBJS) $(LDSCRIPT)
 	$(CC) $(OBJS) $(LDFLAGS) $(LDLIBS) -o $@
@@ -105,6 +109,18 @@ $(BOOT_BUILD)/$(BOOT_TARGET).hex: $(BOOT_BUILD)/$(BOOT_TARGET).elf
 
 $(BOOT_BUILD)/$(BOOT_TARGET).bin: $(BOOT_BUILD)/$(BOOT_TARGET).elf
 	$(OBJCOPY) -O binary $< $@
+
+ifneq ($(COMBINED_HEX),)
+$(COMBINED_HEX): $(BOOT_BUILD)/$(BOOT_TARGET).bin $(BUILD)/$(TARGET).bin \
+                   $(MG_ROOT)/scripts/mk_combined_hex.py force
+	$(PYTHON) $(MG_ROOT)/scripts/mk_combined_hex.py \
+	    --bootloader $(BOOT_BUILD)/$(BOOT_TARGET).bin \
+	    --app $(BUILD)/$(TARGET).bin \
+	    --version $(APP_VERSION) \
+	    --output $@
+endif
+
+force:
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
