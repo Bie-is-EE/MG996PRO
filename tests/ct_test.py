@@ -100,8 +100,9 @@ class Dev:
 
     def write(self, addr, data, dxl_id=None, retry=5):
         """data 是纯数据，地址单独拼 —— 不做任何自动拼装。
-        带重试: 写 EEPROM 参数后 200ms 会触发 Flash 保存(约 100ms CPU 停转),
-        该窗口内的请求会超时, 属于已知现象, 测试不应因此判失败。"""
+        带重试: 写 EEPROM 参数后 200ms 会触发 Flash 保存。正常追加期间
+        固件会在每个编程字之间继续服务 DXL；整页擦除仍可能造成一次较长
+        停顿，所以保留重试。"""
         i = self.id if dxl_id is None else dxl_id
         for _ in range(retry):
             p, _ = self.xfer(frame(i, 0x03,
@@ -111,8 +112,8 @@ class Dev:
         return None
 
     def read(self, addr, n, signed=False, dxl_id=None, retry=5):
-        """读寄存器。带重试: 写 EEPROM 参数后 200ms 会触发一次 Flash 保存,
-        期间 CPU 停转约 100ms, 这一窗口内的请求会超时, 属于已知现象。"""
+        """读寄存器。带重试: 写 EEPROM 参数后 200ms 会触发 Flash 保存；
+        整页擦除时仍可能短暂阻塞，因此保留重试。"""
         i = self.id if dxl_id is None else dxl_id
         for _ in range(retry):
             v = self._read_once(addr, n, signed, i)
@@ -654,7 +655,21 @@ def test_flash_log(d):
                   rl == 0 and rn == 1 and rs == s and rc == 1,
                   "state=(%s,%s,%s,%s)" % (rl, rn, rs, rc))
 
-    e = wr(d, 24, orig, 4); time.sleep(0.35)
+    # 正常追加保存期间持续发 PING，确认 Flash 编程不再把 DXL 应答堵住。
+    e = wr(d, 24, orig, 4)
+    lat_max = 0.0
+    missed = 0
+    t0 = time.time()
+    while time.time() - t0 < 0.5:
+        p, lat = d.xfer(frame(1, 0x01), 0.2)
+        if p is None:
+            missed += 1
+        elif lat is not None and lat > lat_max:
+            lat_max = lat
+        time.sleep(0.005)
+    check("W", "追加保存期间 DXL PING 最大响应 < 40ms",
+          missed == 0 and lat_max < 40.0,
+          "max=%.1fms missed=%d" % (lat_max, missed))
     check("W", "恢复 MovingThreshold 原值",
           e == 0 and rd(d, 24, 4) == orig,
           "err=%s 读到=%s" % (e, rd(d, 24, 4)))
@@ -1004,10 +1019,22 @@ def main():
 
     print("\n=== J 电流模式 ===")
     d.write(11, [0]); time.sleep(0.2)
+    # 切到电流模式时 Goal Current 会复位为 Current Limit。扭矩仍关闭时
+    # 不应因为命令值等于限值而提前累计过载，否则后面使能会被 OL 拒绝。
+    time.sleep(1.2)
+    hw = d.read(70, 1)
+    check("J", "电流模式 Torque=0 1.4s 不误报 OL",
+          hw is not None and (hw & 0x20) == 0,
+          "hw=0x%02X" % (hw or 0))
     d.write(102, [0x2C, 0x01])         # 300 mA
     d.write(64, [1]); time.sleep(0.5)
     cu = d.read(126, 2, signed=True)
     check("J", "电流模式 GoalCur=300 -> 电流 >50mA", cu is not None and abs(cu) > 50, "%s mA" % cu)
+    time.sleep(1.0)
+    hw = d.read(70, 1)
+    check("J", "电流模式 300mA 持续 1s 不误报 OL",
+          hw is not None and (hw & 0x20) == 0,
+          "hw=0x%02X" % (hw or 0))
     d.write(64, [0]); time.sleep(0.15)
     d.write(102, [0x98, 0x08]); time.sleep(0.1)
 

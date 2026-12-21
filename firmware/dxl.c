@@ -1543,9 +1543,10 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
               s_ct_ovr[39] = (uint8_t)((uint16_t)cv >> 8);
               ct_mark(38u); ct_mark(39u);
           }
-          /* 模式 5 用 Goal Current 作限幅, 其他模式直接用它;
+          /* 模式 5 用 Goal Current 作限幅, 其他模式(含电流模式 0)
+           * 直接用它; 模式 0 这里设置的是过载保护阈值。
            * 顺带它也是切模式时复位 Goal Current 的基准值。 */
-          if(s_op_mode != 5u && s_op_mode != 0u)
+          if(s_op_mode != 5u)
           {
               ctrl_vel_set_imax((uint16_t)cv);
           }
@@ -2075,25 +2076,36 @@ static uint8_t dxl_cfg_write_record(uint16_t slot, const dxl_cfg_t *rec)
 
     (void)memcpy(w, rec, sizeof(dxl_cfg_t));
 
-    FLASH_Unlock();
-    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
-
     for(i = 1u; i < DXL_CFG_WORDS; i++)
     {
         /* 擦除态不需要再编程；直接跳过，避免对空白字做无效写入。 */
-        if(w[i] == DXL_CFG_ERASED_WORD) { continue; }
-        if(FLASH_ProgramWord(base + i * 4u, w[i]) != FLASH_COMPLETE)
+        if(w[i] != DXL_CFG_ERASED_WORD)
         {
+            FLASH_Unlock();
+            FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
+            if(FLASH_ProgramWord(base + i * 4u, w[i]) != FLASH_COMPLETE)
+            {
+                FLASH_Lock();
+                return 3u;
+            }
             FLASH_Lock();
-            return 3u;
         }
+        /* 每写一个字就处理一次 DXL 总线：标准编程一个字约 5ms，
+         * 若整条 19 字记录一次性写完会阻塞约 95ms，主机读回/下一个
+         * 请求会超时。这里把总线服务穿插到字之间。 */
+        dxl_poll();
+        dxl_tx_poll();
     }
+    FLASH_Unlock();
+    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
     if(FLASH_ProgramWord(base, w[0]) != FLASH_COMPLETE)
     {
         FLASH_Lock();
         return 3u;
     }
     FLASH_Lock();
+    dxl_poll();
+    dxl_tx_poll();
 
     /* 写后逐字回读校验。 */
     for(i = 0; i < DXL_CFG_WORDS; i++)
@@ -2165,6 +2177,10 @@ static uint8_t dxl_cfg_save(void)
         s_cfg_log.next_slot   = 0u;
     }
 
+    /* 从这一刻起，本次快照已经接管保存工作；保存过程中新到的 EEPROM
+     * 写会重新把 dirty 置 1，等本次记录完成后再保存新快照。 */
+    s_cfg_dirty = 0u;
+
     slot = s_cfg_log.next_slot;
     {
         uint8_t wr = dxl_cfg_write_record(slot, &rec);
@@ -2172,6 +2188,7 @@ static uint8_t dxl_cfg_save(void)
         {
             /* 写入失败的槽位不再复用；重扫 flash 跳过这个半写入槽位。 */
             s_cfg_result = wr;
+            s_cfg_dirty = 1u;
             dxl_cfg_scan();
             dxl_cfg_fail();
             return 0u;
@@ -2183,7 +2200,6 @@ static uint8_t dxl_cfg_save(void)
     s_cfg_log.latest_seq  = rec.seq;
     s_cfg_log.next_slot   = (uint16_t)(slot + 1u);
     s_cfg_log.valid_count++;
-    s_cfg_dirty = 0u;
     s_cfg_retry = 0u;
     s_cfg_result = 1u;
     return 1u;
@@ -2295,6 +2311,9 @@ void dxl_cfg_poll(void)
             if(s_cfg_dirty == 0u) { s_factory_reset_req = 0u; }
             return;
         }
+        /* 保存过程中内嵌的 DXL 处理可能又修改了 EEPROM；
+         * 新 dirty 需要等下一轮去抖后另写一条记录。 */
+        if(s_cfg_dirty != 0u) { return; }
     }
 
     if(s_factory_reset_req != 0u)
@@ -2344,7 +2363,7 @@ static void dxl_reset_goal_limits(void)
     ct_mark(100u); ct_mark(101u);
 
     if(s_op_mode == 0u) { ctrl_set_ref_ma((int16_t)ilim); }
-    else                { ctrl_vel_set_imax((uint16_t)dxl_eff_cur_limit()); }
+    ctrl_vel_set_imax((uint16_t)dxl_eff_cur_limit());
     ctrl_set_limit((uint16_t)((plim * 1000) / 885));   /* 885 -> 1000permil */
     /* 【必须同步 PWM 模式的输出状态】
      * PWM 模式改成"状态驱动"后, s_goal_duty 只在写 Goal PWM(100) 时更新。

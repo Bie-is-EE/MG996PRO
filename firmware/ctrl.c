@@ -509,7 +509,10 @@ static void protect_step(int16_t fb)
                 if(out_abs * 100 >= 1000 * 98) { ovl_hit = 1u; }
             }
 
-            if(ovl_hit != 0u && vabs < 5.0f)
+            /* 扭矩未使能时没有输出，Goal Current 的寄存器值不应累计过载。
+             * 否则电流模式刚切进来(Goal Current 复位为 Current Limit)、
+             * 还没使能扭矩，过 1 秒就会提前锁存 OL，随后使能被拒绝。 */
+            if(s_enabled != 0u && ovl_hit != 0u && vabs < 5.0f)
             {
                 if(s_ovl_cnt < DB_LOAD_TICKS) { s_ovl_cnt++; }
             }

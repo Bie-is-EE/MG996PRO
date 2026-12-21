@@ -45,7 +45,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | G | Realtime Tick(120) | 1 ms 单位、与墙钟一致 |
 | H | Moving(122) 静止/运动状态 | 静止=0；运动时按阈值置 1 |
 | I | 速度模式（OpMode=1） | Goal Velocity 生效，Present Velocity 有响应 |
-| J | 电流模式（OpMode=0） | Goal Current 生效，Present Current 有响应 |
+| J | 电流模式（OpMode=0） | Torque=0 时不误报 OL；Goal Current 生效，Present Current 有响应，300mA 持续 1s 不误报 OL |
 | K | PWM 模式（OpMode=16） | Goal PWM 正/负输出正确 |
 | L | REG_WRITE + ACTION + Registered Instruction(69) | 登记时不执行，ACTION 后到位；69 在登记前/后/ACTION 后为 0/1/0 |
 | M | Sync Write/Read、Bulk Write/Read | 写入生效；读取数据与直接读一致 |
@@ -133,6 +133,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 - 逐次检查未满页时只追加一个槽位、序号递增
 - 满页擦除后 REBOOT，确认最新配置仍保留、日志状态恢复
 - 记录数/槽位越界或擦除次数异常都判 FAIL
+- 正常追加保存期间持续 PING，最大响应 <40ms，确认 Flash 编程不再阻塞 DXL 应答
 
 ## 5. 本轮跳过的保护动作测试
 
