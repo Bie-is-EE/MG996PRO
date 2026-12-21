@@ -56,13 +56,14 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | R | Bus Watchdog(98) | 超时后 Torque 掉电、Goal 写入返回 DATA_RANGE，写 0 清除 |
 | T | 常规可写 EEPROM 项逐项写→读→恢复（ID/Baud/Secondary/Startup/OpMode 由 S/U 单独测；含保护阈值寄存器，不触发保护） | 读回等于写入；不触发保护 |
 | U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3、LED、StartupConfig | 各项实际行为符合代码语义 |
-| S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
-| Z | 最终清理 | FACTORY_RESET 自动重启后 ID/模式/扭矩/默认值正确 |
+  | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
+  | W | 配置追加日志 | 重复写相同值不追加；20 槽用满后擦除并回到 slot0；序号递增；重启后保留最新配置 |
+  | Z | 最终清理 | FACTORY_RESET 自动重启后 ID/模式/扭矩/默认值正确 |
 | V | 保护动作类 | **本轮跳过**（见第 5 节） |
 
 ## 4. 控制表逐项覆盖
 
-> 只有固件 `dxl.c` 实际实现的标准控制表项列入；自定义诊断地址（160~167）不属于 XL330 控制表，不列入覆盖项（U8 使用 166~167 的原始编码器角度验证方向）。
+> 只有固件 `dxl.c` 实际实现的标准控制表项列入；自定义诊断地址（148~150、152~158、160~167）不属于 XL330 控制表，不列入覆盖项（W 使用 148~150 与 152~158 观察落盘结果和配置日志；U8 使用 166~167 的原始编码器角度验证方向）。
 
 | 地址 | 名称 | 测试组 | 说明 |
 |---:|---|---|---|
@@ -121,7 +122,17 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 146 | Present Temperature | F | 0~100 ℃ |
 | 147 | Backup Ready | F | 可读 |
 | 168–222 | Indirect Address 1..28 | B/N | 官方默认 224..251；目标范围 64~251；28 组逐组写到 LED(65) |
-| 224–251 | Indirect Data 1..28 | B/N | 默认 0；自映射时可作普通 RAM；通过各 Indirect Data 写/读 LED |
+  | 224–251 | Indirect Data 1..28 | B/N | 默认 0；自映射时可作普通 RAM；通过各 Indirect Data 写/读 LED |
+
+### W 配置追加日志测试
+
+- 通过诊断寄存器 152~158 读取最新槽位、下一个槽位、保存序号和有效记录数
+- 通过 148~150 检查最近一次落盘结果、重试计数和 dirty 状态
+- 写入与当前相同的 EEPROM 值，确认不新增槽位
+- 连续改 MovingThreshold，最多 21 次写满 20 个槽位，确认第 21 次触发一次整页擦除并写回 slot0
+- 逐次检查未满页时只追加一个槽位、序号递增
+- 满页擦除后 REBOOT，确认最新配置仍保留、日志状态恢复
+- 记录数/槽位越界或擦除次数异常都判 FAIL
 
 ## 5. 本轮跳过的保护动作测试
 
@@ -148,6 +159,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 2. **PWM Slope** 斜坡对实际输出的影响无法通过控制表读数直接观测；只验证寄存器读写和持久化。
 3. **Return Delay Time** 只验证寄存器读写；响应时延未单独统计。
 4. **Protocol Type** 仅支持 2.0；写入寄存器值可读回，但协议栈不切换。
-5. **自定义诊断地址** 160~167 不属于标准控制表，不列入覆盖项；g_enc_good 在 162~165，原始编码器角度 166~167 仅用于 U8 方向验证。
+5. **自定义诊断地址** 148~150、152~158、160~167 不属于标准控制表，不列入覆盖项；148~150/152~158 用于 W 配置日志，g_enc_good 在 162~165，原始编码器角度 166~167 仅用于 U8 方向验证。
 6. ID/Baud 的掉电持久化未单独重启验证；EEPROM 持久化用 PWMSlope(62) 代表项验证。
 7. 控制器协议错误帧（CRC 错、未知指令、非法长度等）未作为控制表项测试。
+8. 配置日志只验证正常追加和满页擦除；擦除瞬间意外掉电、半条记录掉电恢复未做自动注入测试，按单页方案的设计限制接受。

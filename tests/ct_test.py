@@ -565,6 +565,104 @@ def test_drive_led_startup(d):
         wr(d, 60, 0, 1)
         time.sleep(0.7)
 
+def test_flash_log(d):
+    print("\n=== W 配置追加日志 / Flash 磨损 ===")
+
+    def state():
+        return (rd(d, 152, 1), rd(d, 153, 1),
+                rd(d, 154, 4), rd(d, 158, 1))
+
+    d.write(64, [0]); time.sleep(0.2)
+    orig = rd(d, 24, 4)
+    time.sleep(0.35)
+    l0, n0, s0, c0 = state()
+    if orig is None or None in (l0, n0, s0, c0):
+        check("W", "配置日志诊断可读", False,
+              "slot=%s next=%s seq=%s count=%s" % (l0, n0, s0, c0))
+        return
+    check("W", "配置日志诊断可读",
+          True, "slot=%s next=%s seq=%s count=%s" % (l0, n0, s0, c0))
+
+    # 新固件第一次运行可能还没有任何有效记录；先落一份当前快照。
+    if l0 == 0xFF:
+        e = wr(d, 24, orig, 4); time.sleep(0.35)
+        l0, n0, s0, c0 = state()
+        check("W", "首次保存建立配置日志", e == 0 and l0 != 0xFF,
+              "err=%s slot=%s next=%s" % (e, l0, n0))
+
+    # 写相同值不应产生新槽位。
+    e = wr(d, 24, orig, 4); time.sleep(0.35)
+    l1, n1, s1, c1 = state()
+    check("W", "重复写相同值不追加槽位",
+          e == 0 and (l1, n1, s1, c1) == (l0, n0, s0, c0),
+          "before=(%s,%s,%s,%s) after=(%s,%s,%s,%s)" %
+          (l0, n0, s0, c0, l1, n1, s1, c1))
+
+    # 不断改 MovingThreshold，直到观察一次满页擦除。
+    l, n, s, c = l0, n0, s0, c0
+    errors = []
+    wrapped = False
+    last_val = orig
+    prev_val = orig
+    written = 0
+    for i in range(1, 22):
+        val = (orig + 100 + i) % 1000
+        if val == prev_val:
+            val = (val + 1) % 1000
+        e = wr(d, 24, val, 4)
+        written = i
+        time.sleep(0.35)
+        nl, nn, ns, nc = state()
+        if e != 0 or None in (nl, nn, ns, nc):
+            errors.append("i=%d err=%s state=(%s,%s,%s,%s)" %
+                          (i, e, nl, nn, ns, nc))
+        elif n == 20:
+            # 第 21 个槽位开始前触发整页擦除，新记录写回 slot0。
+            if not (nn == 1 and nl == 0 and ns == s + 1 and nc == 1):
+                errors.append("wrap i=%d state=(%s,%s,%s,%s)" %
+                              (i, nl, nn, ns, nc))
+            wrapped = True
+            l, n, s, c = nl, nn, ns, nc
+            last_val = val
+            prev_val = val
+            break
+        else:
+            if not (nn == n + 1 and nl == n and ns == s + 1 and nc == c + 1):
+                errors.append("append i=%d state=(%s,%s,%s,%s) prev=(%s,%s,%s,%s)" %
+                              (i, nl, nn, ns, nc, l, n, s, c))
+        l, n, s, c = nl, nn, ns, nc
+        last_val = val
+        prev_val = val
+
+    check("W", "20 槽页满后擦除一次并回到 slot0", wrapped,
+          "写入次数=%d" % written)
+    check("W", "填页期间每次只追加 1 槽且序号递增", not errors,
+          "；".join(errors[:2]))
+
+    if wrapped:
+        p, _ = d.xfer(frame(1, 0x08))
+        check("W", "满页擦除后 REBOOT 有应答", p is not None, "")
+        time.sleep(2.5)
+        if not d.ping():
+            check("W", "满页擦除后重启在线", False, "PING 无应答")
+        else:
+            v = rd(d, 24, 4)
+            check("W", "满页擦除后的最新配置经重启保留",
+                  v == last_val, "期望=%s 读到=%s" % (last_val, v))
+            rl, rn, rs, rc = state()
+            check("W", "重启后日志状态恢复(槽0/next1/序号连续)",
+                  rl == 0 and rn == 1 and rs == s and rc == 1,
+                  "state=(%s,%s,%s,%s)" % (rl, rn, rs, rc))
+
+    e = wr(d, 24, orig, 4); time.sleep(0.35)
+    check("W", "恢复 MovingThreshold 原值",
+          e == 0 and rd(d, 24, 4) == orig,
+          "err=%s 读到=%s" % (e, rd(d, 24, 4)))
+    rs, rr, rdy = rd(d, 148, 1), rd(d, 149, 1), rd(d, 150, 1)
+    check("W", "配置落盘结果诊断 == 成功", rs == 1 and rr == 0 and rdy == 0,
+          "result=%s retry=%s dirty=%s" % (rs, rr, rdy))
+
+
 def test_identity(d):
     print("\n=== S ID / Secondary ID / Baud Rate(8) ===")
     d.write(64, [0]); time.sleep(0.1)
@@ -1177,6 +1275,7 @@ def main():
     test_modes45(d)
     test_drive_led_startup(d)
     test_drive_direction(d)
+    test_flash_log(d)
     test_identity(d)
     final_cleanup(d)
 

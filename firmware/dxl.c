@@ -125,8 +125,8 @@ static inline uint16_t dxl_now_us(void)
 
 /* ==================== 掉电保存的配置区 ====================
  * 用片内 Flash 最后一个 4KB 扇区(0x0000F000)模拟 EEPROM。
- * CH32V20x 擦除粒度 4KB/扇区, 固件当前约 31KB, 不会碰到这里。
- * 保存: ID / Baud Rate / Return Delay / Operating Mode / Drive Mode。
+ * CH32V20x 擦除粒度 4KB/扇区; 整页分成 20 个 204B 槽位追加保存,
+ * 槽位写满后才擦除整页。
  * 这些都属于 EEPROM 区, 写入要求 Torque Enable=0(ROM Lock),
  * 所以落盘时电机一定没通电, 擦写期间(约几十 ms)控制环暂停是安全的。 */
 /* 【重要】CH32V20x 的 Flash 有两套映射:
@@ -135,21 +135,44 @@ static inline uint16_t dxl_now_us(void)
  * 用 0x0000xxxx 去擦写时 FLASH_ErasePage/FLASH_ProgramWord 会返回
  * FLASH_COMPLETE 但数据不落地 —— 实测落盘状态恒为 4(回读不符)。
  * 读取回读可以用 0x00000000 别名, 但擦写必须用 0x08000000。 */
-#define DXL_CFG_ADDR   0x0800F000u
-#define DXL_CFG_MAGIC  0x584C4431u          /* "1DLX" */
+#define DXL_CFG_ADDR      0x0800F000u
+#define DXL_CFG_MAGIC     0x584C4432u       /* "2DLX": 多槽追加日志格式 */
+#define DXL_CFG_PAGE_SIZE 0x1000u           /* CH32V20x 擦除粒度 4KB */
+/* CH32V20x 擦除后字读取值不是 0xFFFFFFFF, 而是固定的 0xE339E339。 */
+#define DXL_CFG_ERASED_WORD 0xE339E339u
 
 #define DXL_EEPROM_LEN   64u                 /* EEPROM 区 = 地址 0~63 */
 
 typedef struct {
-    uint32_t magic;
+    uint32_t magic;                          /* 最后写入的提交标记 */
+    uint32_t seq;                            /* 保存序号, 跨页擦除继续递增 */
     uint32_t crc;
     uint8_t  ct[DXL_EEPROM_LEN];             /* 整个 EEPROM 区的原始字节 */
-} dxl_cfg_t;                                 /* 72 字节 = 18 个 32 位字 */
+    uint8_t  ext[128];                       /* 预留给后续配置字段(保持擦除态) */
+} dxl_cfg_t;                                 /* 204 字节 = 51 个 32 位字 */
 
-static dxl_cfg_t        s_cfg;
+typedef char dxl_cfg_size_check[(sizeof(dxl_cfg_t) == 204u) ? 1 : -1];
+
+#define DXL_CFG_WORDS   (sizeof(dxl_cfg_t) / 4u)             /* 51 */
+#define DXL_CFG_SLOTS   (DXL_CFG_PAGE_SIZE / sizeof(dxl_cfg_t)) /* 20, 剩余 16B */
+
+typedef char dxl_cfg_slots_check[(DXL_CFG_SLOTS == 20u) ? 1 : -1];
+
+typedef struct {
+    uint8_t  valid;          /* 1 = 找到一个 CRC 有效的记录 */
+    uint8_t  valid_count;    /* 当前页中 CRC 有效的记录数 */
+    uint16_t latest_slot;    /* 最新有效槽位; 0xFF = 无有效记录 */
+    uint16_t next_slot;      /* 下一个可写槽位; == DXL_CFG_SLOTS 表示页满 */
+    uint32_t latest_seq;     /* 最新有效记录的序号 */
+} dxl_cfg_log_t;
+
+static dxl_cfg_log_t s_cfg_log = { 0u, 0u, 0xFFu, 0u, 0u };
 static volatile uint8_t s_reboot_req = 0u;   /* 1 = REBOOT(0x08) 待执行 */
 static volatile uint8_t s_factory_reset_req = 0u; /* 1 = 等配置落盘后自动重启 */
 static volatile uint8_t s_cfg_dirty = 0u;
+/* 最近一次落盘结果: 0=未写过 1=成功 2=擦除失败 3=写入失败
+ * 4=写入回读不符 5=擦除后回读仍非擦除态 */
+static volatile uint8_t s_cfg_result = 0u;
 /* 落盘重试计数。失败时保留 dirty 让下次重试, 但必须有上限 ——
  * 否则一次写入失败就会让主循环每圈都擦一次 Flash(40ms),
  * 设备完全卡死, 而且几秒钟就把 Flash 擦爆。 */
@@ -552,6 +575,20 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
         case 88u: case 89u:              *out = 0u;      return 1u;   /* FF2nd */
         case 90u: case 91u:              *out = 0u;      return 1u;   /* FF1st */
         case 98u:                        *out = 0u;      return 1u;   /* Bus Watchdog */
+        /* 【诊断】148~150: 最近一次落盘结果、重试计数、dirty 标志。 */
+        case 148u:                       *out = s_cfg_result; return 1u;
+        case 149u:                       *out = s_cfg_retry;  return 1u;
+        case 150u:                       *out = s_cfg_dirty;  return 1u;
+        /* 【诊断】152~158: 配置追加日志状态。
+         * 152 = 最新有效槽位(0xFF 无), 153 = 下一个可写槽位(==20 页满),
+         * 154~157 = 最新保存序号(小端), 158 = 有效记录数。 */
+        case 152u:                       *out = (uint8_t)s_cfg_log.latest_slot; return 1u;
+        case 153u:                       *out = (uint8_t)s_cfg_log.next_slot;   return 1u;
+        case 154u:                       *out = (uint8_t)(s_cfg_log.latest_seq & 0xFFu); return 1u;
+        case 155u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 8) & 0xFFu); return 1u;
+        case 156u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 16) & 0xFFu); return 1u;
+        case 157u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 24) & 0xFFu); return 1u;
+        case 158u:                       *out = s_cfg_log.valid_count;           return 1u;
         /* 【诊断】160~161: 主循环最大间隔, 单位 50us (2字节小端) */
         case 160u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)(g_loop_max_ticks&0xFF); return 1u; }
         case 161u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)((g_loop_max_ticks>>8)&0xFF); return 1u; }
@@ -1890,121 +1927,294 @@ void dxl_poll(void)
 
 /* ==================== 配置落盘实现 ==================== */
 
-/* FNV-1a, 覆盖 magic 到 rsvd 共 12 字节 */
+/* FNV-1a，覆盖 magic + seq + ct + 扩展区，共 200 字节，跳过中间的 crc 字段。 */
 static uint32_t dxl_cfg_crc(const dxl_cfg_t *c)
 {
     uint32_t h = 0x811C9DC5u;
     const uint8_t *p = (const uint8_t *)c;
     uint16_t i;
-    /* 【重要】只覆盖 magic(4) + ct[64], 必须跳过 crc 字段本身。
-     * 结构体布局是 magic(4) crc(4) ct[64], 所以:
-     *   p[0..3]  = magic
-     *   p[4..7]  = crc   <- 不能算进去, 否则保存时用的是旧 crc,
-     *                      加载时算出不同值, 校验永远失败, 配置读不回来
-     *   p[8..71] = ct[64]
-     * 以前写成 "从头算 4+64=68 字节", 实际覆盖的是 magic+crc+ct[0..59],
-     * 漏了 ct[60..63] 又多算了 crc —— 这就是"存了但加载不生效"的根因。 */
-    for(i = 0; i < 4u; i++)
+
+    for(i = 0; i < 8u; i++)             /* magic(0..3) + seq(4..7) */
     {
         h ^= (uint32_t)p[i];
         h *= 16777619u;
     }
-    for(i = 0; i < DXL_EEPROM_LEN; i++)
+    for(i = 0; i < (uint16_t)(sizeof(dxl_cfg_t) - 12u); i++)  /* 跳过 crc(8..11) */
     {
-        h ^= (uint32_t)p[8u + i];
+        h ^= (uint32_t)p[12u + i];
         h *= 16777619u;
     }
     return h;
 }
 
-/* 擦除扇区 -> 写 4 个 32 位字。
- * 只有 Torque Enable=0 时才会被标脏(ROM Lock), 所以电机一定没通电。 */
-#define DXL_CFG_WORDS   (sizeof(dxl_cfg_t) / 4u)     /* 18 */
+static uint32_t dxl_cfg_slot_addr(uint16_t slot)
+{
+    return DXL_CFG_ADDR + (uint32_t)slot * (uint32_t)sizeof(dxl_cfg_t);
+}
+
+/* 读一个槽位的 51 个字；用 volatile 重新读 Flash，避免编译器沿用旧缓存。 */
+static void dxl_cfg_read(uint16_t slot, dxl_cfg_t *out)
+{
+    volatile const uint8_t *src =
+        (volatile const uint8_t *)dxl_cfg_slot_addr(slot);
+    uint8_t *dst = (uint8_t *)out;
+    uint32_t i;
+
+    for(i = 0; i < sizeof(dxl_cfg_t); i++)
+    {
+        dst[i] = src[i];
+    }
+}
+
+static uint8_t dxl_cfg_slot_erased(uint16_t slot)
+{
+    volatile const uint32_t *p =
+        (volatile const uint32_t *)dxl_cfg_slot_addr(slot);
+    uint32_t i;
+
+    for(i = 0; i < DXL_CFG_WORDS; i++)
+    {
+        if(p[i] != DXL_CFG_ERASED_WORD) { return 0u; }
+    }
+    return 1u;
+}
+
+static uint8_t dxl_cfg_record_valid(const dxl_cfg_t *c)
+{
+    if(c->magic != DXL_CFG_MAGIC) { return 0u; }
+    if(c->crc != dxl_cfg_crc(c))  { return 0u; }
+    return 1u;
+}
+
+/* 扫描整页：找最新有效记录、有效记录数，以及最后一个被占用的槽位之后的空槽。
+ * 正在写但未写完的槽位会因为 magic/CRC 不通过而跳过，但不会阻止后续追加。 */
+static void dxl_cfg_scan(void)
+{
+    dxl_cfg_log_t st;
+    uint16_t i;
+    uint16_t last_used = 0u;
+    uint8_t  any_used = 0u;
+
+    (void)memset(&st, 0, sizeof(st));
+    st.latest_slot = 0xFFu;
+
+    for(i = 0; i < DXL_CFG_SLOTS; i++)
+    {
+        uint8_t erased = dxl_cfg_slot_erased(i);
+
+        if(erased == 0u)
+        {
+            dxl_cfg_t rec;
+            any_used = 1u;
+            last_used = i;
+            dxl_cfg_read(i, &rec);
+            if(dxl_cfg_record_valid(&rec) != 0u)
+            {
+                st.valid_count++;
+                if((st.valid == 0u) ||
+                   (rec.seq > st.latest_seq) ||
+                   ((rec.seq == st.latest_seq) && (i > st.latest_slot)))
+                {
+                    st.valid       = 1u;
+                    st.latest_seq  = rec.seq;
+                    st.latest_slot = i;
+                }
+            }
+        }
+    }
+
+    /* 只把最后一个被占用槽位之后的区域当作可写区；中间的坏槽位不回收。 */
+    st.next_slot = (any_used != 0u) ? (uint16_t)(last_used + 1u) : 0u;
+    s_cfg_log = st;
+}
+
+static void dxl_cfg_fail(void)
+{
+    if(++s_cfg_retry >= DXL_CFG_RETRY_MAX)
+    {
+        s_cfg_dirty = 0u;
+        s_cfg_retry = 0u;
+    }
+}
+
+static uint8_t dxl_cfg_erase_page(void)
+{
+    uint32_t i;
+
+    FLASH_Unlock();
+    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
+    if(FLASH_ErasePage(DXL_CFG_ADDR) != FLASH_COMPLETE)
+    {
+        FLASH_Lock();
+        s_cfg_result = 2u;
+        return 0u;
+    }
+    FLASH_Lock();
+
+    /* 擦除后逐字确认整页都变成芯片擦除读值，避免"返回成功但实际没擦干净"。 */
+    for(i = 0; i < (DXL_CFG_PAGE_SIZE / 4u); i++)
+    {
+        volatile const uint32_t *chk =
+            (volatile const uint32_t *)(DXL_CFG_ADDR + i * 4u);
+        if(*chk != DXL_CFG_ERASED_WORD)
+        {
+            s_cfg_result = 5u;
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* magic 故意最后写入，作为"记录完整"的提交标记：
+ * 写入中途掉电时 magic 仍是擦除态 0xE339E339，上电扫描不会把半条记录当成有效。 */
+static uint8_t dxl_cfg_write_record(uint16_t slot, const dxl_cfg_t *rec)
+{
+    uint32_t w[DXL_CFG_WORDS];
+    uint32_t base = dxl_cfg_slot_addr(slot);
+    uint32_t i;
+
+    (void)memcpy(w, rec, sizeof(dxl_cfg_t));
+
+    FLASH_Unlock();
+    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
+
+    for(i = 1u; i < DXL_CFG_WORDS; i++)
+    {
+        /* 擦除态不需要再编程；直接跳过，避免对空白字做无效写入。 */
+        if(w[i] == DXL_CFG_ERASED_WORD) { continue; }
+        if(FLASH_ProgramWord(base + i * 4u, w[i]) != FLASH_COMPLETE)
+        {
+            FLASH_Lock();
+            return 3u;
+        }
+    }
+    if(FLASH_ProgramWord(base, w[0]) != FLASH_COMPLETE)
+    {
+        FLASH_Lock();
+        return 3u;
+    }
+    FLASH_Lock();
+
+    /* 写后逐字回读校验。 */
+    for(i = 0; i < DXL_CFG_WORDS; i++)
+    {
+        volatile const uint32_t *chk =
+            (volatile const uint32_t *)(base + i * 4u);
+        if(*chk != w[i]) { return 4u; }
+    }
+    return 1u;
+}
 
 static uint8_t dxl_cfg_save(void)
 {
-    const uint32_t *w   = (const uint32_t *)&s_cfg;
-    const uint32_t *old = (const uint32_t *)DXL_CFG_ADDR;
+    dxl_cfg_t rec;
+    dxl_cfg_t latest;
     uint32_t i;
+    uint16_t slot;
     uint8_t  b;
 
-    /* 1) 把整个 EEPROM 区(地址 0~63)的当前生效值整体导出。
-     *    不逐字段维护 —— 以后加寄存器不用改这里, 也不会漏。 */
+    /* 1) 把整个 EEPROM 区(地址 0~63)的当前生效值整体导出。 */
     for(i = 0; i < DXL_EEPROM_LEN; i++)
     {
         b = 0u;
         (void)dxl_table_get((uint16_t)i, &b);
-        s_cfg.ct[i] = b;
+        rec.ct[i] = b;
     }
-    s_cfg.magic = DXL_CFG_MAGIC;
-    s_cfg.crc   = dxl_cfg_crc(&s_cfg);
-
-    /* 2) 与 Flash 里已有的比对, 完全一样就不写 —— 省擦写寿命。
-     *    CH32V203 Flash 擦写寿命约 1 万次, 主机重复写同值不能每次都擦。 */
-    if(memcmp((const void *)w, (const void *)old, sizeof(dxl_cfg_t)) == 0)
+    rec.magic = DXL_CFG_MAGIC;
+    /* 预留区保持芯片擦除态：字读取值为 0xE339E339，字节为 39 E3 39 E3。 */
+    for(i = 0; i < sizeof(rec.ext); i += 2u)
     {
-        s_cfg_dirty = 0u;
-        s_cfg_retry = 0u;
-        return 1u;
+        rec.ext[i]      = 0x39u;
+        rec.ext[i + 1u] = 0xE3u;
     }
 
-    /* 3) 擦除 + 写入。任一步失败都保留 dirty, 下次主循环重试。 */
-    FLASH_Unlock();
-    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);   /* SDK 示例要求 */
-    if(FLASH_ErasePage(DXL_CFG_ADDR) != FLASH_COMPLETE)
+    /* 2) 与最新有效记录比较；内容完全相同就不写。 */
+    if(s_cfg_log.valid != 0u)
     {
-        FLASH_Lock();
-        if(++s_cfg_retry >= DXL_CFG_RETRY_MAX) { s_cfg_dirty = 0u; s_cfg_retry = 0u; }
-        return 0u;
-    }
-    for(i = 0; i < DXL_CFG_WORDS; i++)
-    {
-        if(FLASH_ProgramWord(DXL_CFG_ADDR + i * 4u, w[i]) != FLASH_COMPLETE)
+        dxl_cfg_read(s_cfg_log.latest_slot, &latest);
+        if(dxl_cfg_record_valid(&latest) != 0u)
         {
-            FLASH_Lock();
-            if(++s_cfg_retry >= DXL_CFG_RETRY_MAX) { s_cfg_dirty = 0u; s_cfg_retry = 0u; }
-            return 0u;
-        }
-    }
-    FLASH_Lock();
-
-    /* 写后回读校验: 逐字比对, 不信"函数返回成功"。
-     * 【重要】必须用 volatile 指针重新读 —— old 是 const uint32_t*,
-     * 编译器会认为它不会变而沿用 memcmp 时缓存的值, 导致校验永远失败。 */
-    for(i = 0; i < DXL_CFG_WORDS; i++)
-    {
-        volatile const uint32_t *chk = (volatile const uint32_t *)(DXL_CFG_ADDR + i * 4u);
-        if(*chk != w[i])
-        {
-            if(++s_cfg_retry >= DXL_CFG_RETRY_MAX) { s_cfg_dirty = 0u; s_cfg_retry = 0u; }
-            return 0u;
+            if((memcmp(rec.ct, latest.ct, sizeof(rec.ct)) == 0) &&
+               (memcmp(rec.ext, latest.ext, sizeof(rec.ext)) == 0))
+            {
+                s_cfg_dirty = 0u;
+                s_cfg_retry = 0u;
+                s_cfg_result = 1u;
+                return 1u;
+            }
         }
     }
 
+    /* 3) 序号跨页擦除继续递增；首次写入从 1 开始。 */
+    rec.seq = (s_cfg_log.valid != 0u) ? (s_cfg_log.latest_seq + 1u) : 1u;
+    if(rec.seq == 0u) { rec.seq = 1u; }
+    rec.crc = dxl_cfg_crc(&rec);
+
+    /* 4) 只有页真的满了才擦除；正常保存只追加一个槽位。 */
+    if(s_cfg_log.next_slot >= DXL_CFG_SLOTS)
+    {
+        if(dxl_cfg_erase_page() == 0u)
+        {
+            dxl_cfg_fail();
+            return 0u;
+        }
+        s_cfg_log.valid       = 0u;
+        s_cfg_log.valid_count = 0u;
+        s_cfg_log.latest_slot = 0xFFu;
+        s_cfg_log.latest_seq  = 0u;
+        s_cfg_log.next_slot   = 0u;
+    }
+
+    slot = s_cfg_log.next_slot;
+    {
+        uint8_t wr = dxl_cfg_write_record(slot, &rec);
+        if(wr != 1u)
+        {
+            /* 写入失败的槽位不再复用；重扫 flash 跳过这个半写入槽位。 */
+            s_cfg_result = wr;
+            dxl_cfg_scan();
+            dxl_cfg_fail();
+            return 0u;
+        }
+    }
+
+    s_cfg_log.valid       = 1u;
+    s_cfg_log.latest_slot = slot;
+    s_cfg_log.latest_seq  = rec.seq;
+    s_cfg_log.next_slot   = (uint16_t)(slot + 1u);
+    s_cfg_log.valid_count++;
     s_cfg_dirty = 0u;
     s_cfg_retry = 0u;
+    s_cfg_result = 1u;
     return 1u;
 }
 
-/* 上电加载: 魔数 + 校验都对才应用, 否则保持默认值 */
+/* 上电加载: 扫描全部槽位，取序号最新的有效记录；没有有效记录就保持默认值。 */
 static void dxl_cfg_load(void)
 {
-    const dxl_cfg_t *c = (const dxl_cfg_t *)DXL_CFG_ADDR;
+    dxl_cfg_t rec;
     uint32_t i;
     uint8_t  b;
     uint8_t  cm;
     uint32_t baud;
 
-    /* 把整个 EEPROM 区(地址 0~63)恢复到覆盖表 —— 只恢复可写地址,
-     * 型号/固件版本这类只读项由固件自己提供, 不接受 Flash 里的值。 */
-    if(c->magic == DXL_CFG_MAGIC && c->crc == dxl_cfg_crc(c))
+    dxl_cfg_scan();
+    s_cfg_retry = 0u;
+    s_cfg_result = 0u;
+
+    if(s_cfg_log.valid != 0u)
     {
-        for(i = 0; i < DXL_EEPROM_LEN; i++)
+        dxl_cfg_read(s_cfg_log.latest_slot, &rec);
+        if(dxl_cfg_record_valid(&rec) != 0u)
         {
-            if(ct_attr[i] & 1u)
+            /* 只恢复可写地址；型号/固件版本等只读项由固件自己提供。 */
+            for(i = 0; i < DXL_EEPROM_LEN; i++)
             {
-                s_ct_ovr[i] = c->ct[i];
-                ct_mark((uint16_t)i);
+                if(ct_attr[i] & 1u)
+                {
+                    s_ct_ovr[i] = rec.ct[i];
+                    ct_mark((uint16_t)i);
+                }
             }
         }
     }
@@ -2052,7 +2262,6 @@ static void dxl_cfg_load(void)
     s_secondary_id = (uint8_t)ct_read_le(12u, 1u);
     s_startup_cfg  = (uint8_t)ct_read_le(60u, 1u);
 }
-
 
 /* Factory Reset 成功后，重启前在备份寄存器写标记；下次启动 main() 闪灯 4 次。 */
 static void dxl_set_factory_reset_blink_flag(void)
