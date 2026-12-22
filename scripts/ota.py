@@ -2,7 +2,7 @@
 """MG996Pro TTL OTA 上位机工具。
 
 流程：
-  1. 默认先用 DXL 写 RAM 地址 159=1，触发 App 关扭矩并复位进入 Bootloader；
+    1. 默认先用 DXL 写 RAM 地址 167=1，触发 App 关扭矩并复位进入 Bootloader；
      设备已经停在 Bootloader（App 无效）时也可用 --no-trigger 直接连接。
     2. Bootloader 固定 1Mbps。
     3. App 版本由固件编译常量决定，OTA 协议不传输 App 版本。
@@ -44,7 +44,7 @@ OTA_CMD_END = 0x04
 OTA_CMD_ABORT = 0x05
 OTA_CMD_REBOOT = 0x06
 OTA_RESP_FLAG = 0x80
-OTA_TRIGGER_ADDR = 159
+OTA_TRIGGER_ADDR = 167
 
 STATUS = {
     0: "OK",
@@ -108,7 +108,7 @@ def read_dxl_status(port, timeout=0.3):
 
 
 def send_ota_trigger(port, dxl_id, app_baud, verbose=True):
-    """写 DXL 地址 159=1。App 不在线/波特率不对时返回 False，不视为致命错误。"""
+    """写 DXL 地址 167=1。App 不在线/波特率不对时返回 False，不视为致命错误。"""
     if verbose:
         print("发送 DXL OTA 触发：id=%d addr=%d baud=%d" % (dxl_id, OTA_TRIGGER_ADDR, app_baud))
     port.reset_input_buffer()

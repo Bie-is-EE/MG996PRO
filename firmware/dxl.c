@@ -220,8 +220,7 @@ static volatile uint8_t  s_wd_val     = 0u;
 static volatile uint16_t s_wd_last_ms = 0u;
 volatile uint8_t         g_wd_tripped = 0u;
 #define DXL_CFG_RETRY_MAX  3u
-/* Flash 落盘结果(供诊断读取, 寄存器 148):
- * 0=还没写过  1=成功  2=擦除失败  3=写入失败  4=回读不符 */
+/* Flash 落盘结果内部状态：0=还没写过 1=成功 2=擦除失败 3=写入失败 4=回读不符 */
 
 static void dxl_cfg_load(void);             /* 实现在文件末尾 */
 static void dxl_reset_goal_limits(void);   /* 实现在文件末尾 */
@@ -378,7 +377,7 @@ static const uint8_t ct_attr[256] = {
     0x00, 0x00, 0x03, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-    0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x01, 0x01, 0x01, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
@@ -578,35 +577,20 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
         case 88u: case 89u:              *out = 0u;      return 1u;   /* FF2nd */
         case 90u: case 91u:              *out = 0u;      return 1u;   /* FF1st */
         case 98u:                        *out = 0u;      return 1u;   /* Bus Watchdog */
-        /* 【诊断】148~150: 最近一次落盘结果、重试计数、dirty 标志。 */
-          case 148u:                       *out = s_cfg_result; return 1u;
-        case 149u:                       *out = s_cfg_retry;  return 1u;
-        case 150u:                       *out = s_cfg_dirty;  return 1u;
-        /* 【诊断】152~158: 配置追加日志状态。
-         * 152 = 最新有效槽位(0xFF 无), 153 = 下一个可写槽位(==20 页满),
-         * 154~157 = 最新保存序号(小端), 158 = 有效记录数。 */
-        case 152u:                       *out = (uint8_t)s_cfg_log.latest_slot; return 1u;
-        case 153u:                       *out = (uint8_t)s_cfg_log.next_slot;   return 1u;
-        case 154u:                       *out = (uint8_t)(s_cfg_log.latest_seq & 0xFFu); return 1u;
-        case 155u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 8) & 0xFFu); return 1u;
-        case 156u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 16) & 0xFFu); return 1u;
-        case 157u:                       *out = (uint8_t)((s_cfg_log.latest_seq >> 24) & 0xFFu); return 1u;
-          case 158u:                       *out = s_cfg_log.valid_count;           return 1u;
-          /* 【OTA】159 = 触发进入 Bootloader；读回恒为 0。 */
+          /* 【自定义 RAM 参数 148~155，掉电恢复默认，不参与配置落盘】 */
+          case 148u:                       *out = ctrl_pos_db_enabled(); return 1u;
+          case 149u:                       *out = (uint8_t)ctrl_pos_db(); return 1u;
+          case 150u:                       *out = (uint8_t)ctrl_pos_hold(); return 1u;
+          case 151u:                       *out = (uint8_t)ctrl_pos_igate(); return 1u;
+          case 152u:                       *out = (uint8_t)ctrl_pos_ighyst(); return 1u;
+          case 153u:                       *out = (uint8_t)(ctrl_pos_ilim() * 100.0f + 0.5f); return 1u;
+          case 154u:                       *out = (uint8_t)(ctrl_vel_ilim() * 100.0f + 0.5f); return 1u;
+          case 155u:                       *out = (uint8_t)(ctrl_cur_ilim() * 100.0f + 0.5f); return 1u;
+          /* 【诊断】165~166: DriveMode 反转前的原始编码器角度(0..16383, 小端) */
+          case 165u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)(g_enc_raw_th14&0xFFu); return 1u; }
+          case 166u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)((g_enc_raw_th14>>8)&0xFFu); return 1u; }
+          /* 【OTA】167 = 触发进入 Bootloader；读回恒为 0。 */
           case OTA_TRIGGER_ADDR:           *out = 0u; return 1u;
-        /* 【诊断】160~161: 主循环最大间隔, 单位 50us (2字节小端) */
-        case 160u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)(g_loop_max_ticks&0xFF); return 1u; }
-        case 161u: { extern volatile uint32_t g_loop_max_ticks; *out=(uint8_t)((g_loop_max_ticks>>8)&0xFF); return 1u; }
-        /* 【诊断】162~165: 编码器 CRC 成功计数, 4字节小端。
-         * 原放在 195~198，但那些地址属于官方 Indirect Address 区，
-         * 实现官方默认映射后不能再占用，按 docs/ISR_OPTIMIZATION.md 挪到 160~167。 */
-        case 162u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)(g_enc_good&0xFF); return 1u; }
-        case 163u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)((g_enc_good>>8)&0xFF); return 1u; }
-        case 164u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)((g_enc_good>>16)&0xFF); return 1u; }
-        case 165u: { extern volatile uint32_t g_enc_good; *out=(uint8_t)((g_enc_good>>24)&0xFF); return 1u; }
-        /* 【诊断】166~167: DriveMode 反转前的原始编码器角度(0..16383, 小端) */
-        case 166u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)(g_enc_raw_th14&0xFFu); return 1u; }
-        case 167u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)((g_enc_raw_th14>>8)&0xFFu); return 1u; }
 
         case 100u: case 101u:            *out = 0u;      return 1u;   /* Goal PWM */
         case 102u: case 103u:            *out = 0u;      return 1u;   /* Goal Current */
@@ -1427,6 +1411,19 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
 {
     uint16_t end = (uint16_t)(addr + n);      /* 写入区间 [addr, end) */
 
+    /* 148~155 是 RAM 自定义参数；所有字节写完后按新值统一下发。 */
+    if(addr <= 155u && end > 148u)
+    {
+        if(addr <= 148u && end > 148u) { ctrl_pos_set_db_enabled(ct_read_le(148u, 1u)); }
+        if(addr <= 149u && end > 149u) { ctrl_pos_set_db(ct_read_le(149u, 1u)); }
+        if(addr <= 150u && end > 150u) { ctrl_pos_set_hold((int16_t)ct_read_le(150u, 1u)); }
+        if(addr <= 151u && end > 151u) { ctrl_pos_set_igate((int16_t)ct_read_le(151u, 1u)); }
+        if(addr <= 152u && end > 152u) { ctrl_pos_set_ighyst((int16_t)ct_read_le(152u, 1u)); }
+        if(addr <= 153u && end > 153u) { ctrl_pos_set_ilim((float)ct_read_le(153u, 1u) * 0.01f); }
+        if(addr <= 154u && end > 154u) { ctrl_vel_set_ilim((float)ct_read_le(154u, 1u) * 0.01f); }
+        if(addr <= 155u && end > 155u) { ctrl_cur_set_ilim((float)ct_read_le(155u, 1u) * 0.01f); }
+    }
+
     /* Goal PWM (100, 2 字节, i16): RAM 里的"当前 PWM 上限"。
      * 单位换算: XL330 用 885 = 100%, 我们内部用 1000 permil = 100%
      *   s_limit = |GoalPWM| * 1000 / 885   (钳到 0~1000)
@@ -1634,8 +1631,8 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
         return DXL_ERR_ACCESS;
     }
 
-    /* 【OTA】写入 159 = 1：先关扭矩，等状态包发出后复位进入 Bootloader。
-     * 地址 159 不是标准寄存器，未写入覆盖层，也不参与 EEPROM 落盘。 */
+    /* 【OTA】写入 167 = 1：先关扭矩，等状态包发出后复位进入 Bootloader。
+     * 地址 167 不是标准寄存器，未写入覆盖层，也不参与 EEPROM 落盘。 */
     if(addr == OTA_TRIGGER_ADDR)
     {
         if(val != 1u) { return DXL_ERR_DATA_LIMIT; }
@@ -1723,9 +1720,13 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
         /* Secondary ID(12): 0~252 启用, 253~255 关闭; 允许写任意字节。 */
         case 64u: case 65u:                                    /* Torque Enable / LED */
                                      if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
-        case 68u: /* Status Return Level */
-                                     if(val > 2u)              { return DXL_ERR_DATA_LIMIT; } break;
-        default: break;
+          case 68u: /* Status Return Level */
+                                       if(val > 2u)              { return DXL_ERR_DATA_LIMIT; } break;
+          case 148u: /* Deadzone enable */
+                                       if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
+          case 153u: case 154u: case 155u: /* Integral limits: 0..100% */
+                                       if(val > 100u)            { return DXL_ERR_DATA_LIMIT; } break;
+          default: break;
     }
 
     s_ct_ovr[addr] = val;

@@ -310,7 +310,7 @@ def read_info(path, dxl_id, baud, timeout=DXL_TIMEOUT, retries=3):
 
 
 def read_custom(path, dxl_id, baud, retries=3):
-    """地址 148..167 共 20 字节的自定义诊断寄存器。"""
+    """地址 148..167 共 20 字节的自定义寄存器/参数区。"""
     last = None
     try:
         with open_serial(path, baud) as ser:
@@ -356,8 +356,8 @@ def write_register(path, dxl_id, baud, addr, size, value, retries=3):
         raise DxlError("写入长度只能是 1/2/4 字节")
     if value < 0 or value >= (1 << (8 * size)):
         raise DxlError("数值超出 %d 字节范围" % size)
-    if addr == 159:
-        raise DxlError("地址 159 会触发 OTA，请在『固件升级』页触发")
+    if addr == 167:
+        raise DxlError("地址 167 会触发 OTA，请在『固件升级』页触发")
     data = value.to_bytes(size, "little")
     last = None
     try:

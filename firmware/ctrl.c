@@ -166,6 +166,7 @@ static volatile int16_t  s_pdb      = 70;    /* 死区半宽, 单位 0.01 度 (5
                                               * 放大到 0.5 度以兼容个体差异(不同电机的静摩擦/齿隙不同) */
 static volatile int16_t  s_hold_ma  = 3;     /* 死区内保持电流 mA。加在电流给定上(电流环输入端),
                                               * 速度环积分器在死区冻结所以不会被抵消。正负都试, 推荐 3~5mA */
+static volatile uint8_t  s_db_enable = 1u;   /* 1 = 启用死区/预紧逻辑，0 = 关闭并走正常闭环 */
 static volatile uint8_t  s_pos_hold = 0u;    /* 1 = 当前在死区内 */
 static volatile int16_t  s_hold_out = 0;
 static volatile uint8_t  s_hold_dir = 3u;   /* 偏置方向: 0=跟随误差 1=固定正 2=固定负 3=与误差反向(默认, 2026-11-19 基线)
@@ -830,6 +831,12 @@ void  ctrl_pos_set_gains(float kp, float ki, float kd) { s_pkp = kp; s_pki = ki;
 void  ctrl_pos_set_ff(float kv, float ka) { s_pkv = kv; s_pka = ka; }
 void  ctrl_pos_set_vmax(uint16_t r) { s_pvmax = (int16_t)r; }
 void  ctrl_pos_set_db(uint16_t x100) { s_pdb = (int16_t)x100; }
+void  ctrl_pos_set_db_enabled(uint8_t en)
+{
+    s_db_enable = (en != 0u) ? 1u : 0u;
+    if(s_db_enable == 0u) { s_pos_hold = 0u; s_hold_out = 0; }
+}
+uint8_t ctrl_pos_db_enabled(void) { return s_db_enable; }
 void  ctrl_pos_set_ilim(float frac) { s_pilim_frac = frac; }
 void  ctrl_pos_set_hdir(uint8_t d) { s_hold_dir = d; }
 void  ctrl_pos_set_vgate(int16_t rpm) { s_db_vgate = rpm; }
@@ -948,6 +955,7 @@ void ctrl_pos_step(float theta_deg)
      *   - 不做闭环 => 没有极限环
      * 条件里保留"参考静止", 否则拖动滑动条时会被死区挡住跟不上。 */
     /* 死区判定: 误差小于半宽 且 参考静止 且 电机够慢 */
+    if(s_db_enable != 0u)
     {
         float db_in = (float)s_pdb * 0.01f;
         uint8_t ref_still = (uint8_t)(fabsf(s_pref_d) < 0.5f);
@@ -986,6 +994,10 @@ void ctrl_pos_step(float theta_deg)
         {
             if((fabsf(err) < db_in) && ref_still && vel_ok) { s_pos_hold = 1u; }
         }
+    }
+    else
+    {
+        s_pos_hold = 0u;
     }
 
     p = s_pkp * err;

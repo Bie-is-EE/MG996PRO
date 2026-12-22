@@ -31,7 +31,7 @@
 #define OTA_BOOT_VERSION       0x0102u      /* v1.02：1 Mbps、协议2、无 App 版本字段 */
 
 /* ---- App 侧触发 / 备份寄存器标志（DR1/DR2 留给 FACTORY_RESET 闪灯） ---- */
-#define OTA_TRIGGER_ADDR       159u
+#define OTA_TRIGGER_ADDR       167u
 #define OTA_BKP_MAGIC1         0x4F54u       /* 'OT' */
 #define OTA_BKP_MAGIC2         0x4154u       /* 'AT' */
 

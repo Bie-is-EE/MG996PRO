@@ -116,6 +116,7 @@ float    ctrl_pos_kp(void); float ctrl_pos_ki(void); float ctrl_pos_kd(void);
 float    ctrl_pos_kv(void); float ctrl_pos_ka(void);
 uint16_t ctrl_pos_vmax(void);
 uint16_t ctrl_pos_db(void);    /* 死区半宽 0.01度 */
+uint8_t  ctrl_pos_db_enabled(void);         /* 1=启用死区/预紧 */
 int16_t  ctrl_pos_hold(void);  /* 预紧电流 mA */
 uint8_t  ctrl_pos_hdir(void);  /* 预紧方向 */
 float    ctrl_pos_dbg(void);   /* 死区内P增益 */
@@ -130,6 +131,7 @@ float    ctrl_pos_fb(void);                  /* 最近角度反馈(度) */
 void     ctrl_pos_step(float theta_deg);     /* 1 kHz 调用 */
 /* 死区与附加参数 */
 void     ctrl_pos_set_db(uint16_t x100);      /* 死区半宽, 单位 0.01 度 */
+void     ctrl_pos_set_db_enabled(uint8_t en);  /* 死区/预紧总开关 */
 void     ctrl_pos_set_ilim(float frac);       /* 位置环积分限幅占 PVMAX 比例 */
 void     ctrl_vel_set_ilim(float frac);       /* 速度环积分限幅占 VIMAX 比例 */
 void     ctrl_cur_set_ilim(float frac);       /* 电流环积分限幅占输出限幅比例 */

@@ -267,13 +267,13 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
         <button class="tab-btn" type="button" data-tab="raw">原始地址</button>
     </nav>
 
-    <div id="tab-custom" class="tab-panel">
-      <div class="tab-head">
-        <div>
-          <h2 class="tab-title">MG996Pro 自定义寄存器</h2>
-          <p class="tab-desc">地址 148–167 的自定义诊断区；一次 READ 读回全部 20 字节。</p>
-        </div>
-        <button id="readCustomBtn" class="btn primary" type="button" disabled>读取</button>
+      <div id="tab-custom" class="tab-panel">
+        <div class="tab-head">
+          <div>
+            <h2 class="tab-title">MG996Pro 自定义寄存器</h2>
+            <p class="tab-desc">地址 148–167 的自定义区域；一次 READ 读回全部 20 字节。</p>
+          </div>
+          <button id="readCustomBtn" class="btn primary" type="button" disabled>读取</button>
       </div>
       <div id="customStatus" class="status-line">请先选择设备。</div>
       <div class="table-wrap">
@@ -287,14 +287,28 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
               <th>解释</th>
             </tr>
           </thead>
-          <tbody id="customBody"></tbody>
-        </table>
+            <tbody id="customBody"></tbody>
+          </table>
+        </div>
+        <div class="tool-row">
+          <div class="field">
+            <label for="customParam">写入参数</label>
+            <select id="customParam"></select>
+          </div>
+          <div class="field" style="min-width:150px">
+            <label for="customValue">原始值 <span id="customUnit"></span></label>
+            <input id="customValue" type="number" min="0" max="255" value="0">
+          </div>
+          <div class="field" style="min-width:auto">
+            <span class="field-label">&nbsp;</span>
+            <button id="writeCustomBtn" class="btn primary" type="button" disabled>写入</button>
+          </div>
+        </div>
+        <p class="custom-note">
+          148–155 是 RAM 参数，写入立即生效，重启后恢复默认；不参与配置落盘。
+          156–164 暂未使用；165–166 为只读原始角度；167 为 OTA 触发，请在“固件升级”页操作。
+        </p>
       </div>
-      <p class="custom-note">
-        除地址 159（OTA 触发）外，这些地址是只读诊断。写标准控制表请使用“原始地址”页；
-        写地址 159 会触发升级，请在“固件升级”页操作。
-      </p>
-    </div>
 
     <div id="tab-raw" class="tab-panel">
       <div class="tab-head">
@@ -339,7 +353,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       <div class="tab-head">
         <div>
           <h2 class="tab-title">Release 固件升级（TTL OTA）</h2>
-            <p class="tab-desc">App 运行中以 DXL 地址 159 触发；App 损坏时勾选“直接连接 Bootloader”。版本号由设备固件常量决定，镜像无需携带版本；烧入工具不能修改。</p>
+            <p class="tab-desc">App 运行中以 DXL 地址 167 触发；App 损坏时勾选“直接连接 Bootloader”。版本号由设备固件常量决定，镜像无需携带版本；烧入工具不能修改。</p>
         </div>
       </div>
       <div class="ota-form">
@@ -394,33 +408,29 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   "use strict";
 
   const $ = id => document.getElementById(id);
-  const FLASH_UI_API_VERSION = 3;
+  const FLASH_UI_API_VERSION = 4;
 // 必须与 flash_server.py 的 API_VERSION 同步
   const BAUD_LIST = [
     [4000000, "4 Mbps"], [1000000, "1 Mbps"], [2000000, "2 Mbps"],
     [3000000, "3 Mbps"], [115200, "115200"], [57600, "57600"], [9600, "9600"]
-  ];
-  const CUSTOM_DEFS = [
-    {addr:148, size:1, name:"配置落盘结果",
-     hint:"0 未写 / 1 成功 / 2 擦除失败 / 3 写入失败 / 4 回读不符"},
-    {addr:149, size:1, name:"配置重试计数", hint:""},
-    {addr:150, size:1, name:"配置脏标志", hint:"1 表示等待写入 Flash"},
-    {addr:152, size:1, name:"最新配置槽位", hint:""},
-    {addr:153, size:1, name:"下一配置槽位", hint:"20 表示已换页"},
-    {addr:154, size:4, name:"最新配置序号", hint:""},
-    {addr:158, size:1, name:"有效配置记录数", hint:""},
-    {addr:159, size:1, name:"OTA 触发", hint:"读始终为 0；写 1 进入 Bootloader"},
-    {addr:160, size:2, name:"主循环最大间隔", hint:"单位 50 µs"},
-    {addr:162, size:4, name:"编码器 CRC 成功计数", hint:""},
-    {addr:166, size:2, name:"编码器原始角度", hint:""}
-  ];
+    ];
+    const CUSTOM_DEFS = [
+      {addr:148, size:1, name:"死区开关", hint:"0=关闭，1=启用", write:true, max:1, unit:""},
+      {addr:149, size:1, name:"PDB 死区半宽", hint:"原始值 × 0.01°", write:true, max:255, unit:"×0.01°"},
+      {addr:150, size:1, name:"PHOLD 预紧电流", hint:"mA；HDIR 固定为 3", write:true, max:255, unit:"mA"},
+      {addr:151, size:1, name:"PDIG 电流门限", hint:"0=不限制", write:true, max:255, unit:"mA"},
+      {addr:152, size:1, name:"PDIH 门限迟滞", hint:"mA", write:true, max:255, unit:"mA"},
+      {addr:153, size:1, name:"PILIM 位置积分限幅", hint:"0–100%", write:true, max:100, unit:"%"},
+      {addr:154, size:1, name:"VILIM 速度积分限幅", hint:"0–100%", write:true, max:100, unit:"%"},
+      {addr:155, size:1, name:"CILIM 电流积分限幅", hint:"0–100%", write:true, max:100, unit:"%"},
+      {addr:165, size:2, name:"编码器原始角度", hint:"DriveMode 反转前，只读"},
+      {addr:167, size:1, name:"OTA 触发", hint:"读回为 0；写 1 进入 Bootloader"}
+    ];
+    const CUSTOM_WRITABLE = CUSTOM_DEFS.filter(d => d.write);
   const PHASE_LABEL = {
     starting:"准备中", trigger:"DXL 触发", wait:"等待 Bootloader",
     erase:"擦除 App 区", send:"发送 App", verify:"校验 CRC",
     end:"提交描述页", reboot:"重启 App", done:"完成", error:"失败"
-  };
-  const RESULT_TEXT = {
-    0:"尚未写入", 1:"成功", 2:"擦除失败", 3:"写入失败", 4:"回读不符"
   };
   const S = {
     devices: [],
@@ -529,19 +539,49 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       tdH.textContent = def.hint;
       tr.append(tdA, tdN, tdS, tdV, tdH);
       body.appendChild(tr);
+      }
     }
-  }
 
-  function customDecode(def, value){
-    if (value === null) return "";
-    if (def.addr === 148) return RESULT_TEXT[value] || "未知状态";
-    if (def.addr === 150) return value ? "是：等待落盘" : "否";
-    if (def.addr === 153) return value >= 20 ? "20 / 满页换页" : "槽位 " + value;
-    if (def.addr === 159) return "";
-    if (def.addr === 152) return "槽位 " + value;
-    if (def.addr === 158) return value + " 条";
-    if (def.addr === 160) return value + " × 50 µs";
-    return "";
+    function buildCustomWriteOptions(){
+      const sel = $("customParam");
+      sel.replaceChildren();
+      for (const def of CUSTOM_WRITABLE) {
+        const opt = document.createElement("option");
+        opt.value = String(def.addr);
+        opt.textContent = def.name + " (0x" + def.addr.toString(16).toUpperCase() + ")";
+        sel.appendChild(opt);
+      }
+      sel.value = String(CUSTOM_WRITABLE[0].addr);
+      syncCustomWriteSelection();
+    }
+
+    function syncCustomWriteSelection(){
+      const sel = $("customParam");
+      const def = CUSTOM_WRITABLE.find(d => d.addr === Number(sel.value));
+      if (!def) return;
+      $("customUnit").textContent = def.unit || "";
+      $("customValue").max = String(def.max);
+      let value = "";
+      if (S.customData && def.addr >= 148 && def.addr + def.size <= 148 + S.customData.length) {
+        const off = def.addr - 148;
+        let raw = 0;
+        for (let i = 0; i < def.size; i++) raw += S.customData[off + i] * Math.pow(256, i);
+        value = String(raw);
+      }
+      $("customValue").value = value;
+    }
+
+    function customDecode(def, value){
+      if (value === null) return "";
+      if (def.addr === 148) return value ? "启用" : "关闭";
+      if (def.addr === 149) return (value * 0.01).toFixed(2) + "°";
+      if (def.addr === 150) return value + " mA";
+      if (def.addr === 151) return value ? value + " mA" : "不限制";
+      if (def.addr === 152) return value + " mA";
+      if (def.addr >= 153 && def.addr <= 155) return value + "%";
+      if (def.addr === 165) return String(value);
+      if (def.addr === 167) return "";
+      return "";
   }
 
   function renderCustom(statusText, isError){
@@ -682,6 +722,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("idEnd").disabled = busy;
     $("baudChecks").querySelectorAll("input").forEach(c => { c.disabled = busy; });
     $("readCustomBtn").disabled = busy || !hasDev;
+    $("customParam").disabled = busy || !hasDev;
+    $("customValue").disabled = busy || !hasDev;
+    $("writeCustomBtn").disabled = busy || !hasDev;
     $("rawReadBtn").disabled = busy || !hasDev;
     $("rawWriteBtn").disabled = busy || !hasDev;
       $("otaStartBtn").disabled = busy;
@@ -816,11 +859,47 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       const res = await postJSON("/api/custom/read", {port:$("portSel").value, id:d.id, baud:d.baud});
       S.customData = res.data;
       renderCustom("已读取 20 字节（地址 148–167）。", false);
+      syncCustomWriteSelection();
     } catch(e) {
       S.customData = null;
       renderCustom("读取失败：" + e.message, true);
       notify(e.message, "error");
     } finally {
+      updateBusy();
+    }
+  }
+
+  async function writeCustomParam(){
+    if (!S.selected) { notify("请先选择设备", "error"); return; }
+    const def = CUSTOM_WRITABLE.find(d => d.addr === Number($("customParam").value));
+    if (!def) { notify("请选择要写入的参数", "error"); return; }
+    let raw;
+    try {
+      raw = parseNum($("customValue").value);
+      if (raw < 0 || raw > def.max) {
+        throw new Error(def.name + " 取值范围 0.." + def.max);
+      }
+    } catch(e) {
+      notify(e.message, "error");
+      return;
+    }
+    const d = S.selected;
+    $("writeCustomBtn").disabled = true;
+    try {
+      await postJSON("/api/raw/write", {
+        port:$("portSel").value,
+        id:d.id,
+        baud:d.baud,
+        address:def.addr,
+        size:1,
+        value:raw
+      });
+      notify(def.name + " 写入成功", "ok");
+      await readCustom();
+    } catch(e) {
+      notify(e.message, "error");
+    } finally {
+      syncCustomWriteSelection();
       updateBusy();
     }
   }
@@ -856,7 +935,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       const {addr, size} = rawParams();
       const value = parseNum($("rawValue").value);
       if (value < 0 || value >= Math.pow(256, size)) throw new Error("数值超出 " + size + " 字节范围");
-      if (addr === 159) throw new Error("地址 159 会触发 OTA，请在“固件升级”页操作");
+      if (addr === 167) throw new Error("地址 167 会触发 OTA，请在“固件升级”页操作");
       const d = S.selected;
       $("rawResult").textContent = "写入中 ...";
       const res = await postJSON("/api/raw/write", {port:$("portSel").value, id:d.id, baud:d.baud, address:addr, size:size, value:value});
@@ -1079,6 +1158,8 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("scanBtn").addEventListener("click", startScan);
     $("cancelScanBtn").addEventListener("click", cancelScan);
     $("readCustomBtn").addEventListener("click", readCustom);
+    $("customParam").addEventListener("change", syncCustomWriteSelection);
+    $("writeCustomBtn").addEventListener("click", writeCustomParam);
       $("rawReadBtn").addEventListener("click", rawRead);
       $("rawWriteBtn").addEventListener("click", rawWrite);
       $("otaStartBtn").addEventListener("click", startOta);
@@ -1113,6 +1194,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
 
   buildBauds();
   buildCustomRows();
+  buildCustomWriteOptions();
   bind();
   renderDevices();
   renderInfo();

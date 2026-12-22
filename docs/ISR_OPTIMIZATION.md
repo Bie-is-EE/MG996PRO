@@ -53,9 +53,9 @@ Indirect Address 1..28 = 224..251、Indirect Data = 0，目标限制为 RAM 区 
 
 > 这个坑让本项目的多次调试得出错误结论（反复出现的 "176" 假值都是它）。
 
-**诊断寄存器请用 160~167**（避开 168~223 Indirect Address 和 224~251 Indirect Data）。
-原来放在 195~198 的编码器 CRC 成功计数 `g_enc_good` 已移到 162~165；
-DriveMode 反转前的原始编码器角度放在 166~167。
+**诊断寄存器只保留 165~166 的 DriveMode 原始编码器角度**（避开 168~223 Indirect Address
+和 224~251 Indirect Data）；148~155 已改作 RAM 控制参数，旧的 CRC 计数/主循环间隔等
+诊断字段不再从 DXL 暴露，性能数据应通过 debug 串口遥测读取。
 
 ### 2.2 推荐: 用 debug 串口传数据
 

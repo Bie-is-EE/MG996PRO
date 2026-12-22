@@ -21,7 +21,7 @@
 | `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 代码 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 36,152 B，App 区余量约 16.4 KiB。Debug App 占 61,216 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 36,844 B，App 区余量约 15.8 KiB。Debug App 占 61,216 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -76,7 +76,7 @@ Bootloader 进入 OTA 时会读取并清除备份寄存器 `BKP_DR3/BKP_DR4` 的
 
 App 新增一个非标准 RAM 地址：
 
-- 地址：`159`（`0x9F`）
+- 地址：`167`（`0xA7`）
 - 写入值：`1`
 - 其他值返回 `Data Limit`
 
@@ -88,7 +88,7 @@ App 收到后：
 4. 写 `BKP_DR3/BKP_DR4`
 5. `NVIC_SystemReset()` 复位
 
-正常 App 随时可以通过 DXL 写 159 触发。Bootloader 不提供 DXL 协议；进入后上位机切换为下面的裸帧协议。
+正常 App 随时可以通过 DXL 写 167 触发。Bootloader 不提供 DXL 协议；进入后上位机切换为下面的裸帧协议。
 
 ## 5. Bootloader 协议
 
@@ -157,7 +157,7 @@ u8  reserved[3]
 
 ### 5.3 更新流程
 
-1. 上位机写 DXL 地址 159=1，App 复位
+1. 上位机写 DXL 地址 167=1，App 复位
 2. Bootloader 进入 OTA
 3. 上位机发 HELLO 确认协议/硬件
 4. 发 BEGIN，Bootloader 擦除 `0x08002000–0x0800EFFF` 共 208 个 256 B 页
@@ -176,7 +176,7 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 36,152 B）：
+实测（Release 36,844 B）：
 
 - 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成
@@ -222,7 +222,7 @@ python3 scripts/ota.py \
     --image firmware/build/release/firmware_release.bin
 ```
 
-脚本默认先发 DXL 159=1 触发 App 复位，然后以固定 1 Mbps 连接 Bootloader。参数：
+脚本默认先发 DXL 167=1 触发 App 复位，然后以固定 1 Mbps 连接 Bootloader。参数：
 
 - `--id`：App 当前 DXL ID（默认 1）
 - `--app-baud`：App 当前 DXL 波特率（默认 4000000）

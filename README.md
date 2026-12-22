@@ -176,7 +176,7 @@ bash host_ui/start.sh 8081
 ### 6. TTL OTA 升级
 
 正式版采用 8 KB 常驻 Bootloader + 单 App 槽，App 从 `0x2100` 开始；OTA 不动
-`0x0800F000` 的配置追加日志。App 通过 DXL 写 RAM 地址 `159=1` 触发升级，
+`0x0800F000` 的配置追加日志。App 通过 DXL 写 RAM 地址 `167=1` 触发升级，
 Bootloader 固定使用 1 Mbps 轻量裸帧协议；版本号由 `firmware/fw_version.h`
 的编译常量定义，OTA 协议不传输 App 版本，烧入工具也不能修改版本号。
 Release App 当前版本为 2。
@@ -185,7 +185,7 @@ Release App 当前版本为 2。
 # 首次安装：一次性烧 Bootloader + 合法描述页 + Release App
 scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
-# 日常升级：App 运行中，工具先用 DXL 地址 159 触发复位
+# 日常升级：App 运行中，工具先用 DXL 地址 167 触发复位
 python3 scripts/ota.py --port /dev/ttyACM0 \
     --image firmware/build/release/firmware_release.bin
 ```
@@ -205,7 +205,7 @@ python3 scripts/ota.py --port /dev/ttyACM0 \
 
 独立的浏览器式工具位于 [`flash_ui/`](flash_ui/README.md)：
 支持多波特率/多 ID 扫描，显示 ID、型号、Model Info 和固件版本，读取
-MG996Pro 自定义寄存器（148–167）、原始地址读写，以及单台 TTL OTA。
+MG996Pro 自定义寄存器（148–167，含死区/RAM 参数）、原始地址读写，以及单台 TTL OTA。
 默认第一页是固件升级；工具不设置也不推断镜像版本，升级后通过 DXL 寄存器 6
 读取设备固件版本。当前 Release 固件版本为 2。
 

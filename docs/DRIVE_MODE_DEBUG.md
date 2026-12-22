@@ -12,7 +12,7 @@
 
 ## 当时观察到的数据
 
-诊断寄存器（当时临时放在 148/149=err×100、150=P、151=I、152=D、153=死区标志）：
+当时临时使用的诊断寄存器（历史实验，已全部移除）：
 
 ```
 DriveMode=0（正常）:
@@ -107,9 +107,10 @@ if(g_drive_dir != 0u) { fb = (int16_t)(-fb); }
 - 电流反馈换回环路坐标系：`firmware/ctrl.c` 的 `ctrl_step()`，对应
   `if(g_drive_dir != 0u) { fb = -fb; }`
 - 输出侧反转：`firmware/ctrl.c` 的 `ctrl_step()` 末尾
-- 诊断寄存器（非标准控制表）：
-  - 162~165：`g_enc_good`（编码器 CRC 成功计数）
-  - 166~167：`g_enc_raw_th14`（DriveMode 反转前的原始 14 位角度）
+    - 当前保留的 DXL 原始角度诊断：
+    - 165~166：`g_enc_raw_th14`（DriveMode 反转前的原始 14 位角度，只读）
+    - `g_enc_good` 仅作内部计数，不再映射到 DXL
 - 自动测试：`tests/ct_test.py` 的 `test_drive_direction()`（U8）
 
-临时诊断代码（148~156 等）已清理；当前请使用 160~167 诊断区。
+旧诊断区已回收；当前自定义寄存器映射见
+[MG996Pro 控制表](MG996Pro_control_table.md)。

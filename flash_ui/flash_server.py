@@ -22,7 +22,7 @@ import flash_core as core  # noqa: E402
 
 PAGE_PATH = Path(__file__).resolve().with_name("page.html")
 MAX_BODY = 8 * 1024 * 1024
-API_VERSION = 3
+API_VERSION = 4
 # 页面与后台的 API 版本必须同步修改
 STATE_LOCK = threading.Lock()
 TASK_LOCK = threading.Lock()

@@ -21,7 +21,7 @@
 ## 控制表（XL330-M288）
 
 > 下表是 XL330-M288 的**官方初值**，用于协议兼容与对表。本工程实际使用的
-> EEPROM 默认值、RAM 增益与诊断寄存器差异见
+  > EEPROM 默认值、RAM 增益与自定义寄存器差异见
 > [MG996Pro_control_table.md](MG996Pro_control_table.md)。
 
 ### EEPROM
