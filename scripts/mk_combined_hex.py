@@ -9,6 +9,10 @@ import argparse
 import struct
 import sys
 import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import app_meta  # noqa: E402
 
 FLASH_BASE = 0x00000000
 BOOT_MAX = 0x2000
@@ -21,9 +25,8 @@ HEADER_VERSION = 1
 HW_ID = 996
 
 
-def make_header(app, version):
-    if not (1 <= version <= 255):
-        raise ValueError("版本号必须是 1..255")
+def make_header(app, meta):
+    version = meta["version"]
     if len(app) == 0 or len(app) > APP_MAX:
         raise ValueError("App 大小 %d 超出范围 1..%d" % (len(app), APP_MAX))
     h = bytearray(b"\xFF" * HEADER_SIZE)
@@ -67,7 +70,6 @@ def main():
     ap.add_argument("--bootloader", required=True)
     ap.add_argument("--app", required=True)
     ap.add_argument("--output", required=True)
-    ap.add_argument("--version", type=int, default=1)
     ap.add_argument("--base", type=lambda x: int(x, 0), default=FLASH_BASE,
                     help="代码 Flash 基地址；默认 0(OpenOCD/flash bank)。物理地址版本用 0x08000000")
     args = ap.parse_args()
@@ -78,8 +80,9 @@ def main():
         app = f.read()
     if len(boot) > BOOT_MAX:
         raise ValueError("Bootloader %d 字节超过 %d 字节" % (len(boot), BOOT_MAX))
+    meta = app_meta.parse(app)
 
-    header, app_crc = make_header(app, args.version)
+    header, app_crc = make_header(app, meta)
     segments = [
         (args.base, boot),
         (args.base + HEADER_OFFSET, header),
@@ -90,7 +93,7 @@ def main():
     print("  Bootloader: %5d B @ 0x%08X" % (len(boot), args.base))
     print("  描述页    : %5d B @ 0x%08X" % (len(header), args.base + HEADER_OFFSET))
     print("  ReleaseApp: %5d B @ 0x%08X  CRC32=0x%08X  version=%d" %
-          (len(app), args.base + APP_OFFSET, app_crc, args.version))
+          (len(app), args.base + APP_OFFSET, app_crc, meta["version"]))
     return 0
 
 

@@ -4,9 +4,10 @@
 
 - Bootloader 常驻，App 单槽，不做 A/B 自动回退
 - 只支持 Release 构建通过 TTL OTA；Debug 仍用 WCH-Link 直连烧录
-- 单台舵机，固定 4 Mbps、轻量裸帧协议，无 ID 寻址
+- 单台升级、无 ID 寻址；新 Bootloader 固定 1 Mbps，工具兼容旧 4 Mbps
 - App 通过 DXL 写触发器进入 Bootloader；App 损坏时 Bootloader 自动停留
 - 支持 CRC32、型号（HW ID）、大小校验；不做签名/加密
+- 版本号内嵌在 App 镜像末尾的元数据中，烧入工具不能写入
 - 更新期间不改配置追加日志（`0x0800F000`）
 
 ## 1. Flash 布局
@@ -17,10 +18,10 @@
 |---|---|---:|---|
 | `0x00000000–0x00001FFF` | `0x08000000` | 8 KB | Bootloader |
 | `0x00002000–0x000020FF` | `0x08002000` | 256 B | App 描述页（提交标记） |
-| `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 代码 |
+| `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 图像（代码 + 末尾 32 B 元数据） |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 36,220 B，App 区余量约 16.8 KB。Debug App 占 61,216 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 36,308 B（代码 36,276 B + 元数据 32 B），App 区余量约 16.3 KiB。Debug App 占 61,216 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -51,8 +52,19 @@ Bootloader 与 App 使用不同的 startup：
 - 传输协议里的 CRC 同样使用标准 CRC-32（IEEE，Python `zlib.crc32`）
 - 描述页 **最后写入**；写成功后 Bootloader 才认为 App 可启动
 - 上电时 Bootloader 校验描述页 magic/格式/型号/大小/header CRC/app CRC
-- app_version 范围 `1..255`；App 启动时读取它并作为 DXL `Firmware Version(6)` 显示，**不做防降级/版本比较**
+- app_version 由新 Bootloader 从 App 镜像末尾元数据写入，范围 `1..255`；旧 4 Mbps Bootloader 的字段仅作兼容
+- 新 App 的 DXL `Firmware Version(6)` 读取镜像内嵌元数据，不使用描述页里的 `app_version`
 - 没有数字签名；CRC 只保证传输/Flash 完整性，不能防恶意固件
+
+### 2.1 固件版本与镜像元数据
+
+- 版本源在 `firmware/fw_version.h` 的 `MG_FW_VERSION`（当前为 `2`），范围 1..255
+- 构建 Release 时，`scripts/mk_app_image.py` 在 `firmware_release.bin` 末尾追加 32 B 元数据：
+  - magic `0x5641474D`（字节 “MGAV”）
+  - u32 version、u32 hw_id、u32 flags，其余保留
+- Bootloader 在 END 校验镜像 CRC 后读取这段元数据：magic/version/hw_id 不合法则返回 `BAD_SIZE`；描述页的 `app_version` 也取自这里
+- App 启动后用描述页 `app_size` 找到镜像末尾元数据，DXL `Firmware Version(6)` 从该元数据读取；找不到时退回编译值
+- 烧入工具（`scripts/ota.py` 和 `flash_ui`）不接受版本参数；协议 BEGIN 里的 app_version 字段保留仅为兼容旧 4 Mbps Bootloader，新 Bootloader 忽略它
 
 ## 3. 启动流程
 
@@ -84,7 +96,8 @@ App 收到后：
 
 ## 5. Bootloader 协议
 
-串口：USART1 半双工 TTL，固定 **4 Mbps**，无 ID。
+串口：USART1 半双工 TTL。新 Bootloader 固定 **1 Mbps**（HELLO 版本 `0x0101`）；
+工具连接时先试 1 Mbps，失败后兼容旧的 4 Mbps（`0x0100`）。均无 ID。
 
 ### 5.1 帧格式
 
@@ -117,6 +130,9 @@ u32 app_size
 u32 app_crc32
 u32 flags
 ```
+
+`app_version` 字段仅用于兼容旧 Bootloader；新 Bootloader 在 END 时改用 App 镜像末尾
+MGAV 元数据，并忽略该字段。烧入工具不提供版本参数。
 
 HELLO 响应 payload（16 字节）：
 
@@ -153,8 +169,9 @@ u8  reserved[3]
 4. 发 BEGIN，Bootloader 擦除 `0x08002000–0x0800EFFF` 共 208 个 256 B 页
 5. 逐页发 DATA，Bootloader 用 WCH 快速页编程写入并回读确认
 6. 发 END，Bootloader 计算 Flash 内 App CRC 并与 BEGIN 中的值比较
-7. 校验通过后写描述页，再回 OK，延时 20 ms 后复位
-8. 新 App 启动；配置页保持不变
+7. 读取镜像末尾 MGAV 元数据，确认版本和 HW ID 合法
+8. 校验通过后用元数据版本写描述页，再回 OK，延时 20 ms 后复位
+9. 新 App 启动；配置页保持不变
 
 DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的写指针，Bootloader 直接回 OK，不重复写 Flash。ACK 丢失后上位机重发最后一页是安全的。
 
@@ -166,12 +183,14 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 36,220 B）：
+实测（Release 36,308 B，含 32 B 元数据）：
 
-- 正常触发 OTA：约 2.8 s
+- 新 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
+- 旧 4 Mbps Bootloader 回退兼容：约 2.8 s
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成
 - 错误 App CRC32：END 返回 `CRC_ERR`，描述页仍无效
 - OTA 前后 `MovingThreshold`、ID、模式等配置页值保持
+- 向 BEGIN 传入错误 version=99、镜像元数据为 2 时，新 Bootloader 仍提交版本 2
 
 ## 7. 编译、首次安装和日常升级
 
@@ -185,16 +204,13 @@ make -C firmware MODE=release
 产物：
 
 - `firmware/build/bootloader/bootloader.{elf,hex,bin}`
-- `firmware/build/release/firmware_release.{elf,hex,bin}`（链接地址 `0x2100`，只能通过 Bootloader/OTA 运行）
+- `firmware/build/release/firmware_release.{elf,hex,bin}`（链接地址 `0x2100`；`.bin` 末尾含 32 B 固件元数据）
 - `firmware/build/release/bootloader_plus_release.hex`：Bootloader + 合法描述页 + Release App 的合并 HEX，一次性首次烧录用
 
 合并 HEX 默认使用代码 Flash 的 0-based 地址（0x0000/0x2000/0x2100），
 与 WCH 工具链和 OpenOCD 的 flash bank 一致；WCH-LinkUtility 的 Program Address
-设为 `0x08000000`。合并文件的描述页版本可用 `APP_VERSION` 覆盖：
-
-```bash
-make -C firmware MODE=release APP_VERSION=2
-```
+设为 `0x08000000`。版本号在 `firmware/fw_version.h` 中修改后重新编译；
+构建会同步固件二进制、元数据尾部、描述页和合并 HEX，不能由烧入工具覆盖。
 
 首次安装（会擦除部分或全部 Flash，配置页可能丢失）：
 
@@ -211,20 +227,19 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 ```bash
 python3 scripts/ota.py \
-  --port /dev/ttyACM0 \
-  --image firmware/build/release/firmware_release.bin --version 2
+    --port /dev/ttyACM0 \
+    --image firmware/build/release/firmware_release.bin
 ```
 
-脚本默认先发 DXL 159=1 触发 App 复位，再以 4 Mbps 裸帧连接 Bootloader。参数：
+脚本默认先发 DXL 159=1 触发 App 复位；Bootloader 连接先试 1 Mbps，再回退旧 4 Mbps。参数：
 
 - `--id`：App 当前 DXL ID（默认 1）
 - `--app-baud`：App 当前 DXL 波特率（默认 4000000）
 - `--no-trigger`：设备已经停在 Bootloader 时使用（例如首次烧完 Bootloader、App 损坏或断电恢复）
-- `--version`：写入描述页的版本号，范围 1..255；App 重启后 DXL `Firmware Version(6)` 显示该值
 - 需要 Python `pyserial`
 
 > 如果 App 运行在自定义 ID/波特率，触发阶段必须给出对应的 `--id`/`--app-baud`；
-> 进入 Bootloader 后固定为 4 Mbps、无 ID。
+> 新 Bootloader 固定为 1 Mbps、无 ID；旧 Bootloader 4 Mbps 仍可被工具回退连接。
 > 也可以用 [`flash_ui/`](../flash_ui/README.md) 的浏览器界面完成扫描、寄存器读写和单台 OTA。
 
 ## 8. 限制
@@ -232,7 +247,7 @@ python3 scripts/ota.py \
 - 单 App 槽，更新失败不会自动回退到旧 App；需要上位机重新发送
 - Bootloader 自身不能通过 TTL 升级，只能 WCH-Link；升级 Bootloader 可能影响配置页
 - 只有 Release 支持 OTA；Debug 直接烧录到 `0x00000000`，**会覆盖 Bootloader**
-- 单台舵机；无 ID 寻址，多机总线需要后续增加地址/时序
+- 单台升级、无 ID 寻址；多台设备可在同一总线，但只允许目标进入 Bootloader、需关闭其它设备 Bus Watchdog 并暂停其它 DXL 主站
 - 无签名/加密；不防降级
 - 触发依赖 App 还在运行；App 卡死时没有上电等待窗口，需要 WCH-Link 或擦除 App 后恢复
 - 首次安装/某些 OpenOCD 烧写流程可能整片擦除配置页；正常 OTA 不会

@@ -6,8 +6,9 @@
  *   - 描述页有效且没有 OTA 请求：跳转到 App
  *   - 描述页无效或 App 收到 DXL 升级命令设置了 BKP 标志：进入 OTA
  *
- * OTA 使用 USART1 半双工 TTL 总线，固定 4Mbps，轻量裸帧：
+ * OTA 使用 USART1 半双工 TTL 总线，固定 1Mbps，轻量裸帧：
  *   A5 5A | cmd | seq | len_lo len_hi | payload[len] | crc32(cmd..payload)
+ * App 版本从镜像末尾的 MGAV 元数据读取（烧入工具不能写入版本）；
  * 写入 App 区使用 WCH 快速页编程（256B/页）。App 描述页最后写入，
  * 中途掉电时描述页无效，下次启动仍会停留在 Bootloader。
  ******************************************************************************/
@@ -16,7 +17,7 @@
 #include "ota.h"
 #include <string.h>
 
-#define BOOT_BAUD                 4000000u
+#define BOOT_BAUD                 1000000u
 #define BOOT_RX_TIMEOUT_US        20000u
 #define BOOT_SYNC_TIMEOUT_US      10000u
 #define BOOT_ERASED_WORD          0xE339E339u
@@ -344,6 +345,22 @@ static uint8_t boot_app_valid(ota_header_t *out)
     return 1u;
 }
 
+/* 固件版本必须来自镜像本身末尾的 MGAV 元数据，而不是上位机 BEGIN 参数。 */
+static uint8_t boot_image_meta_version(uint32_t app_size, uint32_t *version)
+{
+    const uint8_t *p;
+    uint32_t v;
+
+    if(app_size < OTA_APP_META_SIZE || app_size > OTA_APP_MAX_SIZE) { return 0u; }
+    p = (const uint8_t *)(OTA_APP_ADDR_FLASH + app_size - OTA_APP_META_SIZE);
+    if(boot_get_u32(p) != OTA_APP_META_MAGIC) { return 0u; }
+    if(boot_get_u32(p + 8u) != OTA_HW_ID) { return 0u; }
+    v = boot_get_u32(p + 4u);
+    if(v == 0u || v > 255u) { return 0u; }
+    *version = v;
+    return 1u;
+}
+
 static void boot_jump_app(void)
 {
     typedef void (*app_entry_t)(void) __attribute__((aligned(4)));
@@ -452,7 +469,7 @@ static uint8_t boot_cmd_begin(uint8_t seq)
         boot_reply(OTA_CMD_BEGIN, seq, OTA_STATUS_BAD_HW);
         return 0u;
     }
-    if(b.app_size == 0u || b.app_size > OTA_APP_MAX_SIZE)
+    if(b.app_size < OTA_APP_META_SIZE || b.app_size > OTA_APP_MAX_SIZE)
     {
         boot_reply(OTA_CMD_BEGIN, seq, OTA_STATUS_BAD_SIZE);
         return 0u;
@@ -523,6 +540,7 @@ static uint8_t boot_cmd_data(uint8_t seq)
 static uint8_t boot_cmd_end(uint8_t seq)
 {
     uint32_t crc;
+    uint32_t meta_version;
 
     if(s_active == 0u || s_expected_offset != s_pages * OTA_PAGE_SIZE)
     {
@@ -535,6 +553,12 @@ static uint8_t boot_cmd_end(uint8_t seq)
         boot_reply(OTA_CMD_END, seq, OTA_STATUS_CRC_ERR);
         return 0u;
     }
+    if(boot_image_meta_version(s_begin.app_size, &meta_version) == 0u)
+    {
+        boot_reply(OTA_CMD_END, seq, OTA_STATUS_BAD_SIZE);
+        return 0u;
+    }
+    s_begin.app_version = meta_version;   /* BEGIN 的 version 字段仅兼容旧工具 */
 
     boot_make_header(&s_hdr, &s_begin);
     if(boot_flash_write_header(&s_hdr) == 0u ||

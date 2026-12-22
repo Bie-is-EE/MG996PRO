@@ -24,7 +24,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 - **三环串级控制**：10 kHz 电流环 → 速度环 → 位置环，带位置积分死区、死区保持、增益归一化和力矩关闭/故障时高阻滑行
 - **完整的测量链**：ADC 连续采样 + DMA 窗口平均、NTC 温度、母线电压、14 位磁编码器和二阶 PLL 测速
 - **Dynamixel Protocol 2.0 从站**（正式版）：按 XL330-M288 控制表实现常用寄存器（含 Profile 轨迹、Homing、限位、Sync/Bulk、Factory Reset 等），Model Number = 1200
-- **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 4 Mbps 轻量裸协议和 WCH 快速页编程写入，CRC32 校验后提交描述页
+- **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 1 Mbps 轻量裸协议（兼容旧 4 Mbps）和 WCH 快速页编程写入，固件版本内嵌在镜像元数据中，CRC32 校验后提交描述页
 - **MG996Pro调试**（`host_ui/`）：Python 标准库 HTTP 服务 + pyserial + 内嵌浏览器页面；支持 Linux / Windows，可打包成 Windows exe；支持实时曲线、参数整定、阶跃测试、带宽扫频、突发采集示波器、总线压测
 - **烧录/DXL 上位机**（`flash_ui/`）：多舵机扫描与固件版本显示、MG996Pro 自定义寄存器读取、原始地址读写、单台 TTL OTA
 - **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
@@ -177,7 +177,9 @@ bash host_ui/start.sh 8081
 
 正式版采用 8 KB 常驻 Bootloader + 单 App 槽，App 从 `0x2100` 开始；OTA 不动
 `0x0800F000` 的配置追加日志。App 通过 DXL 写 RAM 地址 `159=1` 触发升级，
-Bootloader 使用 4 Mbps 轻量裸帧协议和 WCH 快速页编程接收 Release App。
+Bootloader 默认使用 1 Mbps 轻量裸帧协议（工具会先试 1 Mbps，再兼容旧 4 Mbps）；
+版本号由 `firmware/fw_version.h` 定义，构建时写入 App 镜像末尾元数据，
+烧入工具不再接受版本号参数。Release App 当前版本为 2。
 
 ```bash
 # 首次安装：一次性烧 Bootloader + 合法描述页 + Release App
@@ -185,14 +187,15 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 # 日常升级：App 运行中，工具先用 DXL 地址 159 触发复位
 python3 scripts/ota.py --port /dev/ttyACM0 \
-    --image firmware/build/release/firmware_release.bin --version 2
+    --image firmware/build/release/firmware_release.bin
 ```
 
 限制：
 
 - 单槽、无 A/B；更新中断后需要上位机重新发送，不会自动回退旧 App
 - 仅 Release 支持 OTA；Debug 仍直接烧 `0x00000000`，会覆盖 Bootloader
-- 单台舵机、固定 4 Mbps、无 ID 寻址；无签名/防降级
+- Bootloader 无 ID 寻址；单台升级时其它设备可留在总线上运行 App，但必须保证只有目标处于 Bootloader、关闭其它设备的 Bus Watchdog、暂停其它 DXL 主站
+- 无签名/加密，不防降级
 - Bootloader 自身更新仍需 WCH-Link
 - 首次安装或部分 OpenOCD 烧写流程可能擦除配置页，正常 OTA 不会
 
@@ -203,7 +206,8 @@ python3 scripts/ota.py --port /dev/ttyACM0 \
 独立的浏览器式工具位于 [`flash_ui/`](flash_ui/README.md)：
 支持多波特率/多 ID 扫描，显示 ID、型号、Model Info 和固件版本，读取
 MG996Pro 自定义寄存器（148–167）、原始地址读写，以及单台 TTL OTA。
-固件版本来自 OTA 描述页的 `app_version`，升级到版本 2 后会显示 2。
+默认第一页是固件升级；镜像版本由固件内嵌元数据只读显示，烧入工具不能修改。
+固件版本来自 DXL 寄存器 6，当前 Release 固件版本为 2。
 
 ```bash
 python3 -m pip install -r flash_ui/requirements.txt
@@ -211,7 +215,8 @@ bash flash_ui/start.sh 8082
 # 浏览器打开 http://127.0.0.1:8082
 ```
 
-当前 Bootloader 仍为单台、无 ID 寻址；该工具不集成 WCH-Link/OpenOCD 烧写。
+当前 Bootloader 无 ID 寻址，只允许目标设备进入 Bootloader；其它设备可保持 App，
+但需关闭其 Bus Watchdog 并暂停其它 DXL 主站。该工具不集成 WCH-Link/OpenOCD 烧写。
 
 ---
 
@@ -276,7 +281,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 - 外力将电机拧出保持死区时，可能产生短暂振荡
 - 调试版功能较多，已接近 64 KB Flash 上限
 - 正式版 OTA 为单 App 槽，没有 A/B 自动回退；Bootloader 只能通过 WCH-Link 更新
-- 正式版 OTA 只支持单台舵机、固定 4 Mbps 裸协议；Debug 不参与 OTA
+- 正式版 OTA 的 Bootloader 为 1 Mbps（兼容旧 4 Mbps）、无 ID 寻址；Debug 不参与 OTA
 - 调试版串口遥测看不到 20 kHz PWM 纹波；需要波形细节时使用突发采集
 - Dynamixel 从站实现了 XL330-M288 控制表的寄存器地址，但部分功能语义简化或未实现（如 Drive Mode bit2、Control Table Backup、Fast Sync/Bulk Read、电气冲击检测等），不等同于官方完整固件；详见 [MG996Pro 控制表](docs/MG996Pro_control_table.md) 的“未实现 / 简化功能”
 - MG996Pro调试支持 Linux / Windows（Windows 可打包成 exe），但只支持调试版固件；正式版固件不提供其所需的遥测

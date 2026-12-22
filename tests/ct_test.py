@@ -21,6 +21,25 @@ BAUD_OS = {
     3000000: termios.B3000000, 4000000: termios.B4000000,
 }
 
+
+def _expected_fw_version():
+    """当前构建的固件镜像内嵌版本，用于核对寄存器 6。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    scripts = os.path.join(root, "scripts")
+    image = os.path.join(root, "firmware", "build", "release",
+                         "firmware_release.bin")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    try:
+        import app_meta
+        with open(image, "rb") as f:
+            return app_meta.parse(f.read())["version"]
+    except Exception:
+        return None
+
+
+EXPECTED_FW_VERSION = _expected_fw_version()
+
 # ---------------- 协议层 ----------------
 def crc16(d):
     c = 0
@@ -879,8 +898,9 @@ def main():
     check("A", "Model Information(2) == 996(项目标识)", info == 996,
           "读到 %s" % info)
     ver = d.read(6, 1)
-    check("A", "Firmware Version(6) 可读(1..255)", isinstance(ver, int) and 1 <= ver <= 255,
-          "读到 %s（来自 OTA 描述页）" % ver)
+    check("A", "Firmware Version(6) == 镜像内嵌版本",
+          EXPECTED_FW_VERSION is not None and ver == EXPECTED_FW_VERSION,
+          "读到 %s，期望 %s" % (ver, EXPECTED_FW_VERSION))
     proto = d.read(13, 1)
     check("A", "Protocol Type(13) == 2", proto == 2, "读到 %s" % proto)
     pb, _ = d.xfer(frame(0xFE, 0x01), 0.15)

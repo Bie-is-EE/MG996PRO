@@ -167,7 +167,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     </div>
     <div class="top-meta">
       <span class="pill live">Release OTA</span>
-      <span class="pill">Bootloader 固定 4 Mbps</span>
+        <span class="pill">Bootloader 1 Mbps · 兼容旧 4 Mbps</span>
       <button id="refreshPortsBtn" class="btn ghost" type="button">刷新串口</button>
     </div>
   </header>
@@ -244,7 +244,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
         <div class="version-hero">
           <div class="hero-label">Firmware Version</div>
           <div id="infoFw" class="hero-value">—</div>
-          <div class="hero-sub">DXL 控制表地址 6 · OTA 描述页 App 版本</div>
+          <div class="hero-sub">DXL 控制表地址 6 · 固件镜像内嵌版本</div>
         </div>
         <div class="info-grid">
           <div class="info-item"><span>型号</span><b id="infoModel">—</b></div>
@@ -260,12 +260,12 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
 
   <section class="panel tools">
     <nav class="tabs" aria-label="功能页签">
-      <button class="tab-btn active" type="button" data-tab="custom">自定义寄存器</button>
-      <button class="tab-btn" type="button" data-tab="raw">原始地址</button>
-      <button class="tab-btn" type="button" data-tab="ota">固件升级</button>
+        <button class="tab-btn active" type="button" data-tab="ota">固件升级</button>
+        <button class="tab-btn" type="button" data-tab="custom">自定义寄存器</button>
+        <button class="tab-btn" type="button" data-tab="raw">原始地址</button>
     </nav>
 
-    <div id="tab-custom" class="tab-panel active">
+    <div id="tab-custom" class="tab-panel">
       <div class="tab-head">
         <div>
           <h2 class="tab-title">MG996Pro 自定义寄存器</h2>
@@ -333,11 +333,11 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       <pre id="rawResult" class="result">尚未操作</pre>
     </div>
 
-    <div id="tab-ota" class="tab-panel">
+    <div id="tab-ota" class="tab-panel active">
       <div class="tab-head">
         <div>
           <h2 class="tab-title">Release 固件升级（TTL OTA）</h2>
-          <p class="tab-desc">App 运行中以 DXL 地址 159 触发；App 损坏时勾选“直接连接 Bootloader”。</p>
+          <p class="tab-desc">App 运行中以 DXL 地址 159 触发；App 损坏时勾选“直接连接 Bootloader”。镜像版本由固件内嵌，工具不能修改。</p>
         </div>
       </div>
       <div class="ota-form">
@@ -348,10 +348,6 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
         <div class="field">
           <label for="otaBaud">App 波特率</label>
           <select id="otaBaud"></select>
-        </div>
-        <div class="field">
-          <label for="otaVersion">写入版本号（1–255）</label>
-          <input id="otaVersion" type="number" min="1" max="255" value="1">
         </div>
         <div class="field file-field">
           <label for="otaFile">Release .bin</label>
@@ -364,8 +360,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
         直接连接 Bootloader（App 已损坏 / 上一次升级中断，发送 DXL 触发不会生效）
       </label>
       <div class="warn-box">
-        当前 Bootloader 为单台、无 ID 寻址模式，升级时总线上不要同时连接其它舵机。
-        升级成功后 App 的 Firmware Version 会从描述页更新；控制表/配置页保持不变。
+        当前 Bootloader 无 ID 寻址，只允许目标舵机进入 Bootloader。其它设备可以保持在总线上运行 App；
+        请关闭它们的 Bus Watchdog，并暂停其它 DXL 主站通信。新 Bootloader 1 Mbps，工具自动兼容旧 4 Mbps；
+        升级成功后 Firmware Version 从新固件镜像读取。
       </div>
       <div class="ota-actions">
         <button id="otaStartBtn" class="btn primary" type="button">开始升级</button>
@@ -384,7 +381,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
 
   <footer>
     服务监听 <code>127.0.0.1</code>；页面每 250 ms 读取任务进度。仅通过 TTL 总线操作，
-    不调用 WCH-Link / OpenOCD 烧写。Bootloader 固定 4 Mbps，App 可使用当前 ID 和波特率触发。
+      不调用 WCH-Link / OpenOCD 烧写。Bootloader 1 Mbps（兼容旧 4 Mbps），App 可使用当前 ID 和波特率触发。
   </footer>
 </div>
 
@@ -429,12 +426,13 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     scanTimer: null,
     otaTimer: null,
     keepSelection: null,
-    customData: null,
-    imageBytes: null,
-    imageName: "",
-    imageSize: 0,
-    versionTouched: false,
-    toastTimer: null
+      customData: null,
+      imageBytes: null,
+      imageName: "",
+      imageSize: 0,
+      imageVersion: null,
+      imageMetaError: "",
+      toastTimer: null
   };
 
   function fmtBaud(b){
@@ -451,6 +449,26 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     if (/^0x[0-9a-f]+$/i.test(t)) return parseInt(t.slice(2), 16);
     if (/^[0-9]+$/.test(t)) return parseInt(t, 10);
     throw new Error("数值格式无效（支持十进制或 0x 十六进制）");
+  }
+  function parseEmbeddedVersion(bytes){
+    const MAGIC = 0x5641474D, META_SIZE = 32, HW_ID = 996;
+    if (!bytes || bytes.length < META_SIZE) {
+      return {error:"镜像太小，缺少固件元数据尾部"};
+    }
+    try {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - META_SIZE, META_SIZE);
+      const magic = dv.getUint32(0, true);
+      const version = dv.getUint32(4, true);
+      const hw = dv.getUint32(8, true);
+      if (magic !== MAGIC) return {error:"镜像缺少 MGAV 固件元数据尾部"};
+      if (hw !== HW_ID) return {error:"镜像 HW ID=" + hw + "，不是 MG996Pro"};
+      if (!(version >= 1 && version <= 255)) {
+        return {error:"镜像内嵌版本号不在 1..255"};
+      }
+      return {version: version};
+    } catch(e) {
+      return {error:"解析镜像固件元数据失败"};
+    }
   }
   function selectedKey(d){
     return d ? (d.id + ":" + d.baud) : "";
@@ -653,21 +671,17 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("infoBaudIndex").textContent = String(d.baud_index);
   }
 
-  function syncOtaTarget(){
-    const d = S.selected;
-    if (!d) return;
-    $("otaId").value = d.id;
-    $("otaBaud").value = String(d.baud);
-    if (!S.versionTouched) {
-      $("otaVersion").value = Math.min(255, Math.max(1, d.firmware_version + 1));
+    function syncOtaTarget(){
+      const d = S.selected;
+      if (!d) return;
+      $("otaId").value = d.id;
+      $("otaBaud").value = String(d.baud);
     }
-  }
 
-  function selectDevice(d, keepVersion){
-    S.selected = Object.assign({}, d);
-    S.customData = null;
-    S.versionTouched = false;
-    renderDevices();
+    function selectDevice(d){
+      S.selected = Object.assign({}, d);
+      S.customData = null;
+      renderDevices();
     renderInfo();
     syncOtaTarget();
     renderCustom("设备 " + d.id + " @ " + fmtBaud(d.baud) + "，点击“读取”。", false);
@@ -687,11 +701,10 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("readCustomBtn").disabled = busy || !hasDev;
     $("rawReadBtn").disabled = busy || !hasDev;
     $("rawWriteBtn").disabled = busy || !hasDev;
-    $("otaStartBtn").disabled = busy;
-    $("otaId").disabled = S.otaRunning;
-    $("otaBaud").disabled = S.otaRunning;
-    $("otaVersion").disabled = S.otaRunning;
-    $("otaFile").disabled = S.otaRunning;
+      $("otaStartBtn").disabled = busy;
+      $("otaId").disabled = S.otaRunning;
+      $("otaBaud").disabled = S.otaRunning;
+      $("otaFile").disabled = S.otaRunning;
     $("otaNoTrigger").disabled = S.otaRunning;
   }
 
@@ -873,7 +886,6 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
         notify("写入成功", "ok");
       }
       if (addr === 7 || addr === 8) {
-        S.versionTouched = true;
         notify("设备 ID/波特率可能已变化，请重新扫描", "ok");
       }
     } catch(e) {
@@ -932,10 +944,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       return d;
     });
     if (!found) S.devices.push(Object.assign({}, info));
-    S.selected = Object.assign({}, info);
-    S.customData = null;
-    S.versionTouched = false;
-    renderDevices();
+      S.selected = Object.assign({}, info);
+      S.customData = null;
+      renderDevices();
     renderInfo();
     syncOtaTarget();
     updateBusy();
@@ -965,13 +976,12 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   async function startOta(){
     if (S.scanning || S.otaRunning) return;
     if (!S.imageBytes) { notify("请先选择 Release .bin", "error"); return; }
-    let id, baud, version;
+    if (S.imageMetaError) { notify(S.imageMetaError, "error"); return; }
+    let id, baud;
     try {
       id = parseNum($("otaId").value);
       baud = Number($("otaBaud").value);
-      version = parseNum($("otaVersion").value);
       if (id < 0 || id > 252) throw new Error("目标 ID 必须在 0..252");
-      if (!(version >= 1 && version <= 255)) throw new Error("版本号必须是 1..255");
     } catch(e) {
       notify(e.message, "error");
       return;
@@ -988,11 +998,10 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     updateBusy();
     try {
       const s = await postJSON("/api/ota", {
-        port: $("portSel").value,
-        id: id,
-        baud: baud,
-        version: version,
-        no_trigger: $("otaNoTrigger").checked,
+          port: $("portSel").value,
+          id: id,
+          baud: baud,
+          no_trigger: $("otaNoTrigger").checked,
         image_b64: bytesToBase64(S.imageBytes)
       });
       renderOta(s);
@@ -1069,26 +1078,39 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("scanBtn").addEventListener("click", startScan);
     $("cancelScanBtn").addEventListener("click", cancelScan);
     $("readCustomBtn").addEventListener("click", readCustom);
-    $("rawReadBtn").addEventListener("click", rawRead);
-    $("rawWriteBtn").addEventListener("click", rawWrite);
-    $("otaStartBtn").addEventListener("click", startOta);
-    $("otaVersion").addEventListener("input", function(){ S.versionTouched = true; });
-    $("otaFile").addEventListener("change", async function(ev){
-      const f = ev.target.files && ev.target.files[0];
-      if (!f) {
-        S.imageBytes = null; S.imageName = ""; S.imageSize = 0;
-        $("otaFileInfo").textContent = "尚未选择镜像";
-        return;
-      }
-      try {
-        const buf = await f.arrayBuffer();
-        S.imageBytes = new Uint8Array(buf);
-        S.imageName = f.name;
-        S.imageSize = S.imageBytes.length;
-        $("otaFileInfo").textContent = S.imageName + " · " + fmtBytes(S.imageSize);
-      } catch(e) {
-        S.imageBytes = null;
-        $("otaFileInfo").textContent = "读取文件失败：" + e.message;
+      $("rawReadBtn").addEventListener("click", rawRead);
+      $("rawWriteBtn").addEventListener("click", rawWrite);
+      $("otaStartBtn").addEventListener("click", startOta);
+      $("otaFile").addEventListener("change", async function(ev){
+        const f = ev.target.files && ev.target.files[0];
+        if (!f) {
+          S.imageBytes = null; S.imageName = ""; S.imageSize = 0;
+          S.imageVersion = null; S.imageMetaError = "";
+          $("otaFileInfo").textContent = "尚未选择镜像";
+          return;
+        }
+        try {
+          const buf = await f.arrayBuffer();
+          S.imageBytes = new Uint8Array(buf);
+          S.imageName = f.name;
+          S.imageSize = S.imageBytes.length;
+          const meta = parseEmbeddedVersion(S.imageBytes);
+          if (meta.error) {
+            S.imageVersion = null;
+            S.imageMetaError = meta.error;
+            $("otaFileInfo").textContent = S.imageName + " · " + fmtBytes(S.imageSize) + " · " + meta.error;
+            notify(meta.error, "error");
+          } else {
+            S.imageVersion = meta.version;
+            S.imageMetaError = "";
+            $("otaFileInfo").textContent = S.imageName + " · " + fmtBytes(S.imageSize) +
+              " · 内嵌固件版本 " + meta.version;
+          }
+        } catch(e) {
+          S.imageBytes = null;
+          S.imageVersion = null;
+          S.imageMetaError = "读取文件失败";
+          $("otaFileInfo").textContent = "读取文件失败：" + e.message;
         notify("读取文件失败", "error");
       }
     });

@@ -3,6 +3,7 @@
 #include "ctrl.h"
 #include "prof.h"
 #include "ota.h"
+#include "fw_version.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -24,13 +25,13 @@
 /* ---- 身份信息(只读) ---- */
 #define DXL_MODEL_NUMBER   1200u    /* 与 XL330-M288 相同, Wizard 会自动套用其控制表 */
 #define DXL_MODEL_INFO     996u     /* 项目标识 */
-#define DXL_FW_VERSION     1u
+#define DXL_FW_VERSION     ((uint8_t)MG_FW_VERSION)
 #define DXL_PROTOCOL_TYPE  2u       /* 仅 Protocol 2.0 */
 
 /* ---- 运行参数(第 2 步之后可以写) ---- */
 static volatile uint8_t s_id     = 1u;
 static volatile uint8_t s_baud   = 6u;      /* 6 = 4 Mbps */
-/* OTA 描述页的 App 版本；默认/无有效描述页时退回编译值。 */
+/* 固件版本：启动时从镜像末尾元数据读取，默认退回编译值。 */
 static uint8_t s_fw_version = DXL_FW_VERSION;
 
 /* ---- 统计 ---- */
@@ -858,8 +859,9 @@ static uint8_t dxl_should_reply(uint8_t inst)
     return 1u;
 }
 
-/* DXL Firmware Version(6) 显示当前安装的 OTA App 版本。
- * 描述页由 Bootloader 在启动前校验；这里只取 app_version(1~255)。 */
+/* DXL Firmware Version(6) 必须来自固件镜像本身。
+ * App 代码从描述页的 app_size 找到镜像末尾的 MGAV 元数据；描述页里的
+ * app_version 只是 Bootloader 的描述字段，烧入工具不能改写寄存器 6。 */
 static void dxl_load_app_version(void)
 {
     const ota_header_t *h = (const ota_header_t *)OTA_HEADER_ADDR_FLASH;
@@ -868,9 +870,17 @@ static void dxl_load_app_version(void)
     if(h->magic == OTA_HEADER_MAGIC &&
        h->header_version == OTA_HEADER_VERSION &&
        h->hw_id == OTA_HW_ID &&
-       h->app_version >= 1u && h->app_version <= 255u)
+       h->app_size >= OTA_APP_META_SIZE && h->app_size <= OTA_APP_MAX_SIZE)
     {
-        s_fw_version = (uint8_t)h->app_version;
+        ota_app_meta_t meta;
+        memcpy(&meta, (const void *)(OTA_APP_ADDR_FLASH + h->app_size -
+                                    OTA_APP_META_SIZE), sizeof(meta));
+        if(meta.magic == OTA_APP_META_MAGIC &&
+           meta.hw_id == OTA_HW_ID &&
+           meta.version >= 1u && meta.version <= 255u)
+        {
+            s_fw_version = (uint8_t)meta.version;
+        }
     }
 }
 

@@ -17,7 +17,6 @@ OBJCOPY := $(CROSS)objcopy
 OBJDUMP := $(CROSS)objdump
 SIZE    := $(CROSS)size
 PYTHON  ?= python3
-APP_VERSION ?= 1
 
 # CH32V203F8U6 -> D6 (startup 头注释已确认包含 CH32V203F8)
 STARTUP  := startup_ch32v20x_D6.S
@@ -97,8 +96,21 @@ $(BUILD)/$(TARGET).elf: $(OBJS) $(LDSCRIPT)
 $(BUILD)/$(TARGET).hex: $(BUILD)/$(TARGET).elf
 	$(OBJCOPY) -O ihex $< $@
 
+ifeq ($(MODE),release)
+APP_CODE_BIN := $(BUILD)/$(TARGET).code.bin
+$(APP_CODE_BIN): $(BUILD)/$(TARGET).elf
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD)/$(TARGET).bin: $(APP_CODE_BIN) \
+    $(MG_ROOT)/scripts/mk_app_image.py $(MG_ROOT)/scripts/app_meta.py fw_version.h
+	$(PYTHON) $(MG_ROOT)/scripts/mk_app_image.py \
+	    --input $(APP_CODE_BIN) \
+	    --version-header fw_version.h \
+	    --output $@
+else
 $(BUILD)/$(TARGET).bin: $(BUILD)/$(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
+endif
 
 $(BOOT_BUILD)/$(BOOT_TARGET).elf: $(BOOT_OBJS) bootloader.ld
 	$(CC) $(BOOT_OBJS) $(BOOT_LDFLAGS) $(BOOT_LDLIBS) -o $@
@@ -112,11 +124,11 @@ $(BOOT_BUILD)/$(BOOT_TARGET).bin: $(BOOT_BUILD)/$(BOOT_TARGET).elf
 
 ifneq ($(COMBINED_HEX),)
 $(COMBINED_HEX): $(BOOT_BUILD)/$(BOOT_TARGET).bin $(BUILD)/$(TARGET).bin \
-                   $(MG_ROOT)/scripts/mk_combined_hex.py force
+                   $(MG_ROOT)/scripts/mk_combined_hex.py \
+                   $(MG_ROOT)/scripts/app_meta.py force
 	$(PYTHON) $(MG_ROOT)/scripts/mk_combined_hex.py \
 	    --bootloader $(BOOT_BUILD)/$(BOOT_TARGET).bin \
 	    --app $(BUILD)/$(TARGET).bin \
-	    --version $(APP_VERSION) \
 	    --output $@
 endif
 

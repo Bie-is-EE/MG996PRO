@@ -4,11 +4,12 @@
 流程：
   1. 默认先用 DXL 写 RAM 地址 159=1，触发 App 关扭矩并复位进入 Bootloader；
      设备已经停在 Bootloader（App 无效）时也可用 --no-trigger 直接连接。
-  2. Bootloader 固定 4Mbps、轻量裸帧，支持 HELLO/BEGIN/DATA/END。
+    2. 新 Bootloader 固定 1Mbps；工具先试 1Mbps，再兼容旧的 4Mbps Bootloader。
+    3. 版本号从 App .bin 末尾的固件元数据读取，工具不接受版本参数。
 
 用法：
-  python3 scripts/ota.py --port /dev/ttyACM0 \
-      --image firmware/build/release/firmware_release.bin --version 2
+    python3 scripts/ota.py --port /dev/ttyACM0 \
+        --image firmware/build/release/firmware_release.bin
 
   # 设备已处于 Bootloader（例如首次刷完 Bootloader、App 无效）
   python3 scripts/ota.py --port /dev/ttyACM0 --no-trigger \
@@ -20,6 +21,8 @@ import struct
 import sys
 import time
 import zlib
+
+from app_meta import parse as parse_app_meta
 
 try:
     import serial
@@ -33,7 +36,7 @@ OTA_SYNC1 = 0x5A
 OTA_HW_ID = 996
 OTA_APP_MAX_SIZE = 0xCF00
 OTA_PAGE_SIZE = 256
-OTA_BOOT_BAUD = 4000000
+OTA_BOOT_BAUDS = (1000000, 4000000)   # 新 Bootloader 1Mbps，兼容旧 4Mbps
 OTA_PROTO_VERSION = 1
 
 OTA_CMD_HELLO = 0x01
@@ -218,6 +221,28 @@ def wait_bootloader(raw, timeout=8.0):
     raise TimeoutError("未收到 Bootloader HELLO 应答：%s" % last_err)
 
 
+def open_bootloader(port, log=print, timeout_per_baud=2.0):
+    """先尝试 1Mbps，再回退旧 4Mbps。返回 (串口, OtaRaw, HELLO, bps)。"""
+    last = None
+    for baud in OTA_BOOT_BAUDS:
+        p = None
+        try:
+            log("尝试 Bootloader @ %d bps ..." % baud)
+            p = open_port(port, baud, timeout=0.05)
+            raw = OtaRaw(p)
+            raw.drain()
+            hello = wait_bootloader(raw, timeout_per_baud)
+            return p, raw, hello, baud
+        except Exception as e:
+            last = e
+            if p is not None:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+    raise TimeoutError("未找到 Bootloader（1M/4M 均无应答）：%s" % last)
+
+
 def parse_hello(payload, log=print):
     if len(payload) < 13:
         raise RuntimeError("HELLO 应答长度异常：%d" % len(payload))
@@ -235,11 +260,11 @@ def parse_hello(payload, log=print):
     return max_size
 
 
-def ota_update(raw, image, version, log=None, progress=None):
+def ota_update(raw, image, log=None, progress=None):
     if log is None:
         log = print
-    if not (1 <= version <= 255):
-        raise ValueError("版本号必须是 1..255（DXL Firmware Version 为单字节）")
+    meta = parse_app_meta(image)
+    version = meta["version"]
     if len(image) == 0:
         raise ValueError("镜像文件为空")
     if len(image) > OTA_APP_MAX_SIZE:
@@ -285,8 +310,6 @@ def main():
                     help="TTL 串口（默认 $MG996PRO_PORT 或 /dev/ttyUSB0）")
     ap.add_argument("--image", default="firmware/build/release/firmware_release.bin",
                     help="Release App 的 .bin（链接地址 0x2100）")
-    ap.add_argument("--version", type=int, default=1,
-                    help="写入描述页的 App 版本号，1..255（默认 1，DXL Firmware Version 会显示它）")
     ap.add_argument("--id", type=int, default=1, help="App 当前 DXL ID（默认 1）")
     ap.add_argument("--app-baud", type=int, default=4000000,
                     choices=[9600, 57600, 115200, 1000000, 2000000, 3000000, 4000000],
@@ -304,18 +327,20 @@ def main():
 
     try:
         if not args.no_trigger:
-            # App 可能以自定义波特率运行；先按该波特率触发，再切换到 Bootloader 固定 4Mbps。
+            # App 可能以自定义波特率运行；先按该波特率触发，再切换 Bootloader。
             with open_port(args.port, args.app_baud) as p:
                 send_ota_trigger(p, args.id, args.app_baud)
             time.sleep(0.25)
-        # Bootloader 固定 4Mbps。
-        print("连接 Bootloader @ 4Mbps ...")
-        with open_port(args.port, OTA_BOOT_BAUD, timeout=0.05) as p:
-            raw = OtaRaw(p)
-            raw.drain()
-            hello = wait_bootloader(raw)
+        p, raw, hello, boot_baud = open_bootloader(args.port)
+        try:
+            print("连接 Bootloader @ %d bps" % boot_baud)
             parse_hello(hello)
-            ota_update(raw, image, args.version)
+            ota_update(raw, image)
+        finally:
+            try:
+                p.close()
+            except Exception:
+                pass
         print("OTA 完成")
         return 0
     except Exception as e:

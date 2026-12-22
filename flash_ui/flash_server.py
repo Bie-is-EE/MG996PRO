@@ -134,11 +134,11 @@ def _ota_progress(phase, done, total):
         OTA["percent"] = max(0, min(100, pct))
 
 
-def _ota_worker(port, image, version, dxl_id, app_baud, no_trigger):
+def _ota_worker(port, image, dxl_id, app_baud, no_trigger):
     err = None
     info = None
     try:
-        info = core.run_ota(port, image, version, dxl_id, app_baud, no_trigger,
+        info = core.run_ota(port, image, dxl_id, app_baud, no_trigger,
                             _ota_log, _ota_progress)
     except Exception as e:  # noqa: BLE001
         err = str(e)
@@ -215,9 +215,6 @@ def start_ota(body):
     port = _require_port(body)
     dxl_id, app_baud = _parse_id_baud(body)
     no_trigger = bool(body.get("no_trigger"))
-    version = int(body.get("version"))
-    if not (1 <= version <= 255):
-        raise ValueError("版本号必须是 1..255")
     image_b64 = body.get("image_b64")
     if not isinstance(image_b64, str) or not image_b64:
         raise ValueError("请选择固件 .bin")
@@ -230,6 +227,8 @@ def start_ota(body):
     if len(image) > core.ota_lib.OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" %
                          (len(image), core.ota_lib.OTA_APP_MAX_SIZE))
+    meta = core.parse_image_meta(image)
+    version = meta["version"]
     if not TASK_LOCK.acquire(False):
         raise BusyError("总线忙：请等待扫描或 OTA 完成")
     with STATE_LOCK:
@@ -251,7 +250,7 @@ def start_ota(body):
               len(image), version, "直接连接 Bootloader" if no_trigger else "DXL 触发"))
     try:
         t = threading.Thread(target=_ota_worker,
-                             args=(port, image, version, dxl_id, app_baud, no_trigger),
+                             args=(port, image, dxl_id, app_baud, no_trigger),
                              daemon=True)
         t.start()
     except Exception:
@@ -415,7 +414,7 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     url = "http://127.0.0.1:%d" % args.port
     print("MG996Pro 烧录上位机: %s" % url, flush=True)
-    print("TTL 串口: 页面顶部选择；仅支持 Release OTA（Bootloader 固定 4 Mbps）", flush=True)
+    print("TTL 串口: 页面顶部选择；仅支持 Release OTA（Bootloader 1 Mbps，兼容旧 4 Mbps）", flush=True)
     print("按 Ctrl+C 停止", flush=True)
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()

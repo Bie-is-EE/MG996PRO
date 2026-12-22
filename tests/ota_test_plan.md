@@ -20,14 +20,16 @@ python3 tests/ct_test.py
 要求 312 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
-说明：`Firmware Version(6)` 现在来自描述页 `app_version`；A 组验证它在
-1..255 且广播 PING 状态包中的版本字节与 READ 一致，不再写死为 1。
+说明：`Firmware Version(6)` 来自固件镜像末尾的 MGAV 元数据；A 组将它与
+`firmware/build/release/firmware_release.bin` 的内嵌版本精确比较，并检查
+广播 PING 状态包中的版本字节一致。
 
 ## Bootloader 握手
 
 1. App 正常运行，执行 DXL 写地址 159=1；或先烧 Bootloader、App 无效时直接上电。
-2. 以 4 Mbps 发送 HELLO。
-3. 检查返回：protocol=1、hw_id=996、max_app_size=52992。
+2. 新 Bootloader 以 1 Mbps 发送 HELLO；旧 Bootloader 使用 4 Mbps。
+3. 检查返回：protocol=1、hw_id=996、max_app_size=52992；
+   新 Bootloader 版本应为 `0x0101`，旧 Bootloader 为 `0x0100`。
 
 
 ## 合并 HEX 首次烧录
@@ -41,6 +43,7 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 - 一次烧录后可正常进入 Release App，DXL PING/READ 正常
 - 文件包含 0x0000 的 Bootloader、0x2000 的描述页和 0x2100 的 App
+- 描述页 `app_version` 等于固件镜像内嵌版本（当前为 2）
 - 描述页的 app CRC32 与 `firmware_release.bin` 一致
 - 不包含 0x0800F000 配置页；整片烧录后配置可能恢复默认
 
@@ -50,18 +53,19 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 ```bash
 python3 scripts/ota.py \
-  --port "$MG996PRO_PORT" \
-  --image firmware/build/release/firmware_release.bin --version 2
+    --port "$MG996PRO_PORT" \
+    --image firmware/build/release/firmware_release.bin
 ```
 
 检查：
 
 - App 应答 DXL 触发 err=0
+- 工具先尝试 1 Mbps；新 Bootloader 返回 HELLO `0x0101`，旧 Bootloader 回退 4 Mbps
 - Bootloader HELLO app_valid=1（App 有效、由触发进入）
-  - 发送 142 页（36,220 B）完成
-  - 设备自动重启，DXL PING/READ 正常，Torque=0
-  - DXL `Firmware Version(6)` 等于本次 `--version`（PING 状态包中的固件字节也一致）
-- 约 2.8 s（本机实测）
+- 发送 142 页（36,308 B，含 32 B 元数据）完成
+- 设备自动重启，DXL PING/READ 正常，Torque=0
+- DXL `Firmware Version(6)` 等于镜像内嵌版本（当前为 2；PING 里的固件字节一致）
+- 约 3.5 s（新 1 Mbps Bootloader，本机实测）
 - 触发、收发、CRC、描述页提交全流程无超时
 
 ## CRC 错误拒绝
@@ -70,6 +74,7 @@ python3 scripts/ota.py \
 - BEGIN 使用错误的 app_crc32（正确值 xor 1）
 - 发送完整 142 页，END 必须返回 `CRC_ERR (8)`
 - 描述页不得变为有效；随后用正确镜像重新 OTA 成功
+- 向 BEGIN 传入错误 version=99、镜像元数据为 2：新 Bootloader 应仍提交版本 2
 
 本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。
 
@@ -79,8 +84,8 @@ python3 scripts/ota.py \
 
 ```bash
 timeout -s KILL 1.2 python3 scripts/ota.py \
-  --port "$MG996PRO_PORT" \
-  --image firmware/build/release/firmware_release.bin --version 4
+    --port "$MG996PRO_PORT" \
+    --image firmware/build/release/firmware_release.bin
 scripts/debug.sh reset
 ```
 
@@ -97,10 +102,28 @@ scripts/debug.sh reset
 
 1. App 运行时写 `Baud Rate(8)=3`，切到 1 Mbps。
 2. 执行 `scripts/ota.py --app-baud 1000000 ...`。
-3. App 应在 1 Mbps 收到触发并复位；Bootloader 仍固定 4 Mbps 接收。
+3. App 应在 1 Mbps 收到触发并复位；Bootloader 固定 1 Mbps 接收（旧版为 4 Mbps）。
 4. 升级完成后 App 应继续按配置页恢复到 1 Mbps；测试结束恢复 4 Mbps。
 
 本机实测通过。
+
+## 旧 4 Mbps Bootloader 回退
+
+1. 保持旧 Bootloader（HELLO `0x0100`，4 Mbps）在设备上，App 正常运行。
+2. 用新工具执行 OTA。
+3. 日志应先尝试 1 Mbps、超时后回退 4 Mbps，并成功完成升级。
+4. 升级后的新 App 应显示 Firmware Version=2。
+
+本机实测通过。
+
+## 多机总线（单台升级）
+
+1. 总线上连接两台以上 MG996Pro，ID 唯一；只有目标设备进入 Bootloader。
+2. 关闭其它设备的 Bus Watchdog，暂停其它 DXL 主站通信。
+3. 对目标 ID 执行单台 OTA，完成前不要给其它设备发送 DXL 指令。
+4. 升级后目标设备恢复 App，其它设备仍应保持 App 状态和原配置。
+
+需要至少两台实机，当前仅完成了单台路径验证。
 
 ## 配置页保持
 
