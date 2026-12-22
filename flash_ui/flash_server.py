@@ -22,6 +22,8 @@ import flash_core as core  # noqa: E402
 
 PAGE_PATH = Path(__file__).resolve().with_name("page.html")
 MAX_BODY = 8 * 1024 * 1024
+API_VERSION = 2
+# 页面与后台的 API 版本必须同步修改
 STATE_LOCK = threading.Lock()
 TASK_LOCK = threading.Lock()
 SCAN_CANCEL = threading.Event()
@@ -336,6 +338,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/ports":
                 self._send_json(200, {"ok": True, "ports": core.list_ports()})
+                return
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "api_version": API_VERSION})
                 return
             if path == "/api/scan":
                 self._send_json(200, dict({"ok": True}, **_scan_snapshot()))

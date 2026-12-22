@@ -159,7 +159,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
 </head>
 <body>
 <div class="wrap">
-  <header class="topbar">
+    <header class="topbar">
     <div>
       <div class="eyebrow">MG996PRO · TTL BUS TOOL</div>
       <h1>烧录上位机</h1>
@@ -169,8 +169,10 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       <span class="pill live">Release OTA</span>
         <span class="pill">Bootloader 1 Mbps · 兼容旧 4 Mbps</span>
       <button id="refreshPortsBtn" class="btn ghost" type="button">刷新串口</button>
-    </div>
-  </header>
+      </div>
+    </header>
+
+    <div id="backendWarning" class="warn-box" hidden style="margin:0 0 14px"></div>
 
   <section class="panel scan-panel">
     <div class="scan-row">
@@ -392,6 +394,8 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   "use strict";
 
   const $ = id => document.getElementById(id);
+  const FLASH_UI_API_VERSION = 2;
+// 必须与 flash_server.py 的 API_VERSION 同步
   const BAUD_LIST = [
     [4000000, "4 Mbps"], [1000000, "1 Mbps"], [2000000, "2 Mbps"],
     [3000000, "3 Mbps"], [115200, "115200"], [57600, "57600"], [9600, "9600"]
@@ -432,6 +436,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       imageSize: 0,
       imageVersion: null,
       imageMetaError: "",
+      backendMismatch: true,
       toastTimer: null
   };
 
@@ -688,8 +693,8 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     updateBusy();
   }
 
-  function updateBusy(){
-    const busy = S.scanning || S.otaRunning;
+    function updateBusy(){
+      const busy = S.scanning || S.otaRunning || S.backendMismatch;
     const hasDev = !!S.selected;
     $("scanBtn").disabled = busy;
     $("cancelScanBtn").disabled = !S.scanning;
@@ -1013,7 +1018,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     }
   }
 
-  async function refreshPorts(){
+    async function refreshPorts(){
     let data;
     try {
       data = await fetchJSON("/api/ports");
@@ -1021,6 +1026,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       notify(e.message, "error");
       return;
     }
+
     const sel = $("portSel");
     const previous = sel.value;
     sel.replaceChildren();
@@ -1043,6 +1049,24 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     } else {
       const preferred = data.ports.find(p => /ch343|single.serial|1a86/i.test(p.name)) || data.ports[0];
       sel.value = preferred.id;
+    }
+    updateBusy();
+  }
+
+  async function checkBackend(){
+    try {
+      const h = await fetchJSON("/api/health");
+      if (h.api_version !== FLASH_UI_API_VERSION) {
+        throw new Error("API 版本不匹配");
+      }
+      S.backendMismatch = false;
+      $("backendWarning").hidden = true;
+    } catch(e) {
+      S.backendMismatch = true;
+      const w = $("backendWarning");
+      w.textContent = "后台服务与页面版本不一致或尚未启动：请重新运行 " +
+        "bash flash_ui/start.sh 8082，然后刷新本页。";
+      w.hidden = false;
     }
     updateBusy();
   }
@@ -1131,6 +1155,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   renderInfo();
   renderCustom("请先扫描并选择设备。", false);
   updateBusy();
+  checkBackend();
   refreshPorts().then(loadInitialState);
 })();
 </script>

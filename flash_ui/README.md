@@ -29,6 +29,10 @@ Windows 上安装 Python 和 pyserial 后，可直接运行 `flash_ui\start.bat`
 （或 `python flash_ui\flash_server.py --port 8082`）；启动后会自动打开浏览器。
 当前未提供打包好的 exe。
 
+更新 `flash_ui` 代码后必须重启后端进程（`bash flash_ui/start.sh 8082` 会先结束旧实例）；
+只刷新浏览器不会让 Python 进程加载新代码。页面会通过 `/api/health` 检查后台版本，
+发现页面/后台不匹配时会显示重启提示。
+
 Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
 运行本工具或 Dynamixel Wizard 时，不要同时打开同一个串口。
 
@@ -101,6 +105,7 @@ Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/ports` | 枚举串口 |
+| GET | `/api/health` | 页面前后端版本握手 |
 | POST | `/api/scan` | 开始扫描 |
 | GET | `/api/scan` | 扫描状态/结果 |
 | POST | `/api/scan/cancel` | 取消扫描 |
