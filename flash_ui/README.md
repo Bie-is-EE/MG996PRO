@@ -1,8 +1,8 @@
 # MG996Pro 烧录上位机
 
 独立的浏览器式 TTL 总线工具，Python 标准库 HTTP 服务 + pyserial。
- 用于 Release 固件的扫描、基本信息查看、MG996Pro 自定义寄存器读取、
- 原始地址读写和单台 TTL OTA 升级。
+用于 Release 固件的扫描、基本信息查看、MG996Pro 自定义寄存器读取、
+原始地址读写和单台 TTL OTA 升级。
 
 默认页签顺序：**固件升级 → 自定义寄存器 → 原始地址**。
 
@@ -46,8 +46,8 @@ Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
 - 列表显示：ID、波特率、型号、Model Info、**Firmware Version**。
 - 基本信息区显示：型号、Model Number、Model Information、ID、波特率、
   波特率索引和醒目的 **Firmware Version**。
-- `Firmware Version(6)` 来自固件镜像末尾的 MGAV 元数据；描述页无效或元数据
-  不可用时才退回 `firmware/fw_version.h` 的编译值。
+  - `Firmware Version(6)` 直接来自 App 编译常量
+    `firmware/fw_version.h` 的 `MG_FW_VERSION`。
 
 ### 2.2 自定义寄存器
 
@@ -79,12 +79,11 @@ Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
 
 ### 2.4 固件升级
 
-选择 Release `.bin` 后，界面只读显示该镜像内嵌的固件版本；工具不提供版本输入框，
-也不允许烧入工具写入版本。`scripts/ota.py --version` 已移除。流程：
+选择 Release `.bin`；工具不提供版本输入框，也不读取或写入镜像版本。
+App 版本由固件编译常量决定，烧入工具不能修改。流程：
 
 1. App 运行中默认先用 DXL 写地址 159=1 触发 Bootloader；
-2. 新 Bootloader 固定 1 Mbps；工具先试 1 Mbps，收不到 HELLO 再回退旧 4 Mbps；
-   后台显示擦除、发送、校验、重启进度和日志；
+2. Bootloader 固定 1 Mbps；后台显示擦除、发送、校验、重启进度和日志；
 3. 升级成功后重新读取设备信息，界面立即显示新的 Firmware Version。
 
 如果 App 已损坏或上一次升级中断，勾选“直接连接 Bootloader”跳过 DXL 触发。
@@ -121,8 +120,9 @@ Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
 - 只支持 Protocol 2.0 设备；扫描不写控制表。
 - 页面默认使用 4 Mbps；扫描所有波特率/完整 ID 范围时耗时较长，可取消。
 - 没有 A/B 自动回退；OTA 失败后用“直接连接 Bootloader”重发。
-- 版本号由 `firmware/fw_version.h` 的 `MG_FW_VERSION` 定义，范围 1–255；
-  构建时写入镜像末尾元数据和 DXL Firmware Version(6)，烧入工具不能修改。
-- Bootloader 1 Mbps 生效需要先用 WCH-Link 重烧 Bootloader；合并 HEX 已包含。
+- 版本号由 `firmware/fw_version.h` 的 `MG_FW_VERSION` 定义，范围 1–255，
+  直接作为 DXL Firmware Version(6)；OTA 协议不携带版本，烧入工具不能修改。
+- Bootloader 固定 1 Mbps；旧 4 Mbps Bootloader 不兼容，需要先用 WCH-Link
+  重烧 Bootloader，合并 HEX 已包含。
 
 测试步骤见 [`../tests/flash_ui_test_plan.md`](../tests/flash_ui_test_plan.md)。

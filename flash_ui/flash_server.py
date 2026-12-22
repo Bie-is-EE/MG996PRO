@@ -22,7 +22,7 @@ import flash_core as core  # noqa: E402
 
 PAGE_PATH = Path(__file__).resolve().with_name("page.html")
 MAX_BODY = 8 * 1024 * 1024
-API_VERSION = 2
+API_VERSION = 3
 # 页面与后台的 API 版本必须同步修改
 STATE_LOCK = threading.Lock()
 TASK_LOCK = threading.Lock()
@@ -229,8 +229,6 @@ def start_ota(body):
     if len(image) > core.ota_lib.OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" %
                          (len(image), core.ota_lib.OTA_APP_MAX_SIZE))
-    meta = core.parse_image_meta(image)
-    version = meta["version"]
     if not TASK_LOCK.acquire(False):
         raise BusyError("总线忙：请等待扫描或 OTA 完成")
     with STATE_LOCK:
@@ -242,14 +240,13 @@ def start_ota(body):
                 "port": port,
                 "id": dxl_id,
                 "baud": app_baud,
-                "version": version,
                 "image_size": len(image),
                 "no_trigger": no_trigger,
             },
         })
-    _ota_log("开始升级：ID=%d，App 波特率=%s，镜像=%d B，版本=%d，%s" %
-             (dxl_id, core.BAUD_LABELS.get(app_baud, app_baud),
-              len(image), version, "直接连接 Bootloader" if no_trigger else "DXL 触发"))
+    _ota_log("开始升级：ID=%d，App 波特率=%s，镜像=%d B，%s" %
+               (dxl_id, core.BAUD_LABELS.get(app_baud, app_baud),
+                len(image), "直接连接 Bootloader" if no_trigger else "DXL 触发"))
     try:
         t = threading.Thread(target=_ota_worker,
                              args=(port, image, dxl_id, app_baud, no_trigger),
@@ -419,7 +416,7 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     url = "http://127.0.0.1:%d" % args.port
     print("MG996Pro 烧录上位机: %s" % url, flush=True)
-    print("TTL 串口: 页面顶部选择；仅支持 Release OTA（Bootloader 1 Mbps，兼容旧 4 Mbps）", flush=True)
+    print("TTL 串口: 页面顶部选择；仅支持 Release OTA（Bootloader 1 Mbps）", flush=True)
     print("按 Ctrl+C 停止", flush=True)
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()

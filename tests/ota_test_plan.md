@@ -1,12 +1,13 @@
 # Bootloader / TTL OTA 测试计划
 
 适用范围：Release App + 8 KB Bootloader，`scripts/ota.py`，串口 `MG996PRO_PORT`。
-Debug 构建不参与 OTA。
+Bootloader 固定 1 Mbps、协议版本 2；旧 4 Mbps Bootloader 不再兼容。Debug 不参与 OTA。
 
 ## 前提
 
 - 已执行 `make -C firmware MODE=release`
-- 已通过 WCH-Link 烧录 `firmware/build/bootloader/bootloader.elf`
+- 已通过 WCH-Link 烧录 `firmware/build/release/bootloader_plus_release.hex`，
+  或已烧录当前 Bootloader 并用 `--no-trigger` 写入当前 App
 - 设备当前运行 Release App（或停在 Bootloader）
 - TTL 串口空闲，无 Wizard / 上位机占用
 
@@ -20,17 +21,17 @@ python3 tests/ct_test.py
 要求 312 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
-说明：`Firmware Version(6)` 来自固件镜像末尾的 MGAV 元数据；A 组将它与
-`firmware/build/release/firmware_release.bin` 的内嵌版本精确比较，并检查
-广播 PING 状态包中的版本字节一致。
+说明：`Firmware Version(6)` 直接来自 `firmware/fw_version.h` 的编译常量；
+A 组把它与源码中的 `MG_FW_VERSION` 精确比较，并检查广播 PING 状态包中的版本字节一致。
+当前版本为 2。
 
 ## Bootloader 握手
 
 1. App 正常运行，执行 DXL 写地址 159=1；或先烧 Bootloader、App 无效时直接上电。
-2. 新 Bootloader 以 1 Mbps 发送 HELLO；旧 Bootloader 使用 4 Mbps。
-3. 检查返回：protocol=1、hw_id=996、max_app_size=52992；
-   新 Bootloader 版本应为 `0x0101`，旧 Bootloader 为 `0x0100`。
-
+2. 以固定 1 Mbps 发送 HELLO。
+3. 检查返回：protocol=2、bootloader_version=`0x0102`、hw_id=996、
+   max_app_size=52992、app_valid=1。
+4. 工具连接日志应显示 `proto=2`、`ver=0x0102`、1 Mbps。
 
 ## 合并 HEX 首次烧录
 
@@ -43,8 +44,9 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 - 一次烧录后可正常进入 Release App，DXL PING/READ 正常
 - 文件包含 0x0000 的 Bootloader、0x2000 的描述页和 0x2100 的 App
-- 描述页 `app_version` 等于固件镜像内嵌版本（当前为 2）
+- 描述页 `header_version=2`，不包含 `app_version` 字段
 - 描述页的 app CRC32 与 `firmware_release.bin` 一致
+- 描述页 header CRC32 校验通过
 - 不包含 0x0800F000 配置页；整片烧录后配置可能恢复默认
 
 本机 OpenOCD 实测通过。
@@ -60,13 +62,22 @@ python3 scripts/ota.py \
 检查：
 
 - App 应答 DXL 触发 err=0
-- 工具先尝试 1 Mbps；新 Bootloader 返回 HELLO `0x0101`，旧 Bootloader 回退 4 Mbps
-- Bootloader HELLO app_valid=1（App 有效、由触发进入）
-- 发送 142 页（36,308 B，含 32 B 元数据）完成
+- 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
+- Bootloader HELLO protocol=2、版本 `0x0102`、app_valid=1（App 有效、由触发进入）
+- 镜像为普通 Release .bin（当前 36,152 B，无尾部元数据）
+- 发送 142 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
-- DXL `Firmware Version(6)` 等于镜像内嵌版本（当前为 2；PING 里的固件字节一致）
-- 约 3.5 s（新 1 Mbps Bootloader，本机实测）
+- DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
+- OTA 日志不显示镜像版本，也不传输 App 版本
+- 约 3.5 s（1 Mbps，本机实测）
 - 触发、收发、CRC、描述页提交全流程无超时
+
+## 版本写入检查
+
+- BEGIN payload 固定 16 字节：hw_id、app_size、app_crc32、flags，没有 version 字段
+- 描述页没有 app_version 字段
+- 修改 `firmware/fw_version.h` 的 `MG_FW_VERSION` 后重新编译并 OTA，
+  设备寄存器 6 和 PING 返回的版本应同步改变；烧入工具不能单独指定版本
 
 ## CRC 错误拒绝
 
@@ -74,7 +85,6 @@ python3 scripts/ota.py \
 - BEGIN 使用错误的 app_crc32（正确值 xor 1）
 - 发送完整 142 页，END 必须返回 `CRC_ERR (8)`
 - 描述页不得变为有效；随后用正确镜像重新 OTA 成功
-- 向 BEGIN 传入错误 version=99、镜像元数据为 2：新 Bootloader 应仍提交版本 2
 
 本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。
 
@@ -102,17 +112,8 @@ scripts/debug.sh reset
 
 1. App 运行时写 `Baud Rate(8)=3`，切到 1 Mbps。
 2. 执行 `scripts/ota.py --app-baud 1000000 ...`。
-3. App 应在 1 Mbps 收到触发并复位；Bootloader 固定 1 Mbps 接收（旧版为 4 Mbps）。
+3. App 应在 1 Mbps 收到触发并复位；Bootloader 固定 1 Mbps 接收。
 4. 升级完成后 App 应继续按配置页恢复到 1 Mbps；测试结束恢复 4 Mbps。
-
-本机实测通过。
-
-## 旧 4 Mbps Bootloader 回退
-
-1. 保持旧 Bootloader（HELLO `0x0100`，4 Mbps）在设备上，App 正常运行。
-2. 用新工具执行 OTA。
-3. 日志应先尝试 1 Mbps、超时后回退 4 Mbps，并成功完成升级。
-4. 升级后的新 App 应显示 Firmware Version=2。
 
 本机实测通过。
 

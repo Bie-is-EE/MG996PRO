@@ -18,7 +18,6 @@ _SCRIPTS = _REPO / "scripts"
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 import ota as ota_lib
-import app_meta as app_meta_lib
 
 # 与 MG996Pro 控制表 / scripts/ota.py 对齐
 BAUD_RATES = [9600, 57600, 115200, 1000000, 2000000, 3000000, 4000000]
@@ -310,10 +309,6 @@ def read_info(path, dxl_id, baud, timeout=DXL_TIMEOUT, retries=3):
     raise DxlError(str(last) if last else "读取设备信息失败")
 
 
-def parse_image_meta(image):
-    return app_meta_lib.parse(image)
-
-
 def read_custom(path, dxl_id, baud, retries=3):
     """地址 148..167 共 20 字节的自定义诊断寄存器。"""
     last = None
@@ -400,13 +395,10 @@ def run_ota(path, image, dxl_id, app_baud, no_trigger, log, progress):
     if not isinstance(image, (bytes, bytearray)) or not image:
         raise ValueError("镜像为空")
     image = bytes(image)
-    meta = app_meta_lib.parse(image)
-    version = meta["version"]
     if len(image) > ota_lib.OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" %
                          (len(image), ota_lib.OTA_APP_MAX_SIZE))
     pages = (len(image) + ota_lib.OTA_PAGE_SIZE - 1) // ota_lib.OTA_PAGE_SIZE
-    log("镜像内嵌固件版本：%d（来自镜像元数据）" % version)
 
     if not no_trigger:
         if progress:
@@ -425,7 +417,6 @@ def run_ota(path, image, dxl_id, app_baud, no_trigger, log, progress):
 
     if progress:
         progress("wait", 0, pages)
-    log("查找 Bootloader（先 1 Mbps，再兼容旧 4 Mbps）...")
     p, raw, hello, boot_baud = ota_lib.open_bootloader(path, log=log)
     try:
         log("Bootloader 已连接 @ %d bps" % boot_baud)
@@ -446,8 +437,7 @@ def run_ota(path, image, dxl_id, app_baud, no_trigger, log, progress):
         try:
             info = read_info(path, int(dxl_id), int(app_baud), timeout=0.25, retries=1)
             if info:
-                log("App 已重新上线：Firmware Version=%d（来自固件镜像）" %
-                    info["firmware_version"])
+                log("App 已重新上线：Firmware Version=%d" % info["firmware_version"])
                 if progress:
                     progress("done", 1, 1)
                 return info

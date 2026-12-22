@@ -1,6 +1,6 @@
 # MG996Pro 烧录/DXL 上位机测试计划
 
-适用范围：`flash_ui/` 浏览器服务、Release 固件、新 1 Mbps Bootloader（兼容旧 4 Mbps）。
+适用范围：`flash_ui/` 浏览器服务、Release 固件、固定 1 Mbps 的协议 2 Bootloader。
 
 ## 前提
 
@@ -9,13 +9,12 @@
 - 服务启动：`bash flash_ui/start.sh 8082`（或 `python3 flash_ui/flash_server.py`）
 - 浏览器打开 `http://127.0.0.1:8082`
 
-## 0. 页签与版本只读
+## 0. 页签与版本处理
 
 1. 首次打开默认显示“固件升级”页签。
 2. 第二个页签是“自定义寄存器”，第三个是“原始地址”。
-3. 固件升级页没有版本输入框；选择 `.bin` 后只读显示
-   “内嵌固件版本 N”。
-4. 选择缺少 MGAV 元数据的普通 `.bin` 应报错，且不能开始升级。
+3. 固件升级页没有版本输入框，也不显示或读取镜像版本。
+4. 选择任意 Release `.bin` 后只显示文件名和大小；普通构建产物即可直接使用。
 5. 如果后台仍是旧进程，页面应显示“后台服务与页面版本不一致或尚未启动”，
    并禁用操作按钮；重启 `flash_ui/start.sh` 后刷新页面应恢复正常。
 
@@ -53,18 +52,18 @@
 
 ## 4. OTA 与版本显示
 
-1. 选 Release `.bin`，确认只读显示内嵌版本 2；页面不提供版本输入。
+1. 选 Release `.bin`，确认页面不提供版本输入，也不显示镜像版本。
 2. 当前固件版本 2，点击“开始升级”。
-3. 观察日志：DXL 触发、尝试 1 Mbps Bootloader、HELLO、擦除、142 页发送、校验、重启。
-4. 升级成功后页面自动重读设备，Firmware Version 应为 2。
-5. 将 `firmware/fw_version.h` 改为 3，重新编译并刷新页面选择新 `.bin`；
-   页面应显示内嵌版本 3，完成后设备寄存器 6 也应为 3（验证版本只随固件变化）。
+3. 观察日志：DXL 触发、1 Mbps Bootloader、`proto=2`、`ver=0x0102`、
+   擦除、142 页发送、校验、重启。
+4. 升级成功后页面自动重读设备，Firmware Version 应为 2（来自 DXL 寄存器 6）。
+5. 将 `firmware/fw_version.h` 改为 3 并重新编译；页面仍不显示镜像版本，
+   升级完成后设备寄存器 6 应为 3（验证版本来自固件编译常量）。
 6. 再执行一次 OTA，配置（如 MovingThreshold）应保持不变。
 7. 烧 Bootloader only 使 App 无效，勾选“直接连接 Bootloader”，
    用 `--no-trigger` 等价路径完成升级并重新显示版本。
-8. 在旧 4 Mbps Bootloader 上重复第 2 步，日志应先试 1 Mbps 再回退 4 Mbps。
 
-本机实测通过；新 1 Mbps Bootloader 的 OTA 约 3.5 秒，不包含手动选文件时间。
+本机实测通过；1 Mbps Bootloader 的 OTA 约 3.5 秒，不包含手动选文件时间。
 
 ## 5. 回归
 
@@ -74,4 +73,4 @@ python3 tests/ct_test.py
 ```
 
 要求仍为 **312 PASS / 0 FAIL / 6 SKIP**；组 A 的 Firmware Version 检查应与
-`firmware/build/release/firmware_release.bin` 内嵌版本一致，广播 PING 里的固件字节也应一致。
+`firmware/fw_version.h` 的编译常量一致，广播 PING 里的固件字节也应一致。

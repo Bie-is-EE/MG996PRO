@@ -5,7 +5,7 @@
   串口可通过环境变量 MG996PRO_PORT 指定，默认 /dev/ttyUSB0。
   测试计划见 tests/ct_test_plan.md。
   """
-import os, time, termios, sys
+import os, time, termios, sys, re
 
 PORT = os.environ.get("MG996PRO_PORT", "/dev/ttyUSB0")
 FAILS = []
@@ -23,17 +23,14 @@ BAUD_OS = {
 
 
 def _expected_fw_version():
-    """当前构建的固件镜像内嵌版本，用于核对寄存器 6。"""
+    """当前源码的编译期固件版本，用于核对寄存器 6。"""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    scripts = os.path.join(root, "scripts")
-    image = os.path.join(root, "firmware", "build", "release",
-                         "firmware_release.bin")
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
+    header = os.path.join(root, "firmware", "fw_version.h")
     try:
-        import app_meta
-        with open(image, "rb") as f:
-            return app_meta.parse(f.read())["version"]
+        with open(header, "r", encoding="utf-8") as f:
+            m = re.search(r"^\s*#define\s+MG_FW_VERSION\s+([0-9]+)[uUlL]*\b",
+                          f.read(), re.MULTILINE)
+        return int(m.group(1)) if m else None
     except Exception:
         return None
 
@@ -898,7 +895,7 @@ def main():
     check("A", "Model Information(2) == 996(项目标识)", info == 996,
           "读到 %s" % info)
     ver = d.read(6, 1)
-    check("A", "Firmware Version(6) == 镜像内嵌版本",
+    check("A", "Firmware Version(6) == 编译常量版本",
           EXPECTED_FW_VERSION is not None and ver == EXPECTED_FW_VERSION,
           "读到 %s，期望 %s" % (ver, EXPECTED_FW_VERSION))
     proto = d.read(13, 1)

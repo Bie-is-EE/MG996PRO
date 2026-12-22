@@ -4,8 +4,8 @@
 流程：
   1. 默认先用 DXL 写 RAM 地址 159=1，触发 App 关扭矩并复位进入 Bootloader；
      设备已经停在 Bootloader（App 无效）时也可用 --no-trigger 直接连接。
-    2. 新 Bootloader 固定 1Mbps；工具先试 1Mbps，再兼容旧的 4Mbps Bootloader。
-    3. 版本号从 App .bin 末尾的固件元数据读取，工具不接受版本参数。
+    2. Bootloader 固定 1Mbps。
+    3. App 版本由固件编译常量决定，OTA 协议不传输 App 版本。
 
 用法：
     python3 scripts/ota.py --port /dev/ttyACM0 \
@@ -22,8 +22,6 @@ import sys
 import time
 import zlib
 
-from app_meta import parse as parse_app_meta
-
 try:
     import serial
 except ImportError:
@@ -36,8 +34,8 @@ OTA_SYNC1 = 0x5A
 OTA_HW_ID = 996
 OTA_APP_MAX_SIZE = 0xCF00
 OTA_PAGE_SIZE = 256
-OTA_BOOT_BAUDS = (1000000, 4000000)   # 新 Bootloader 1Mbps，兼容旧 4Mbps
-OTA_PROTO_VERSION = 1
+OTA_BOOT_BAUD = 1000000
+OTA_PROTO_VERSION = 2
 
 OTA_CMD_HELLO = 0x01
 OTA_CMD_BEGIN = 0x02
@@ -221,26 +219,21 @@ def wait_bootloader(raw, timeout=8.0):
     raise TimeoutError("未收到 Bootloader HELLO 应答：%s" % last_err)
 
 
-def open_bootloader(port, log=print, timeout_per_baud=2.0):
-    """先尝试 1Mbps，再回退旧 4Mbps。返回 (串口, OtaRaw, HELLO, bps)。"""
-    last = None
-    for baud in OTA_BOOT_BAUDS:
-        p = None
+def open_bootloader(port, log=print, timeout=2.0):
+    """连接固定 1Mbps Bootloader。返回 (串口, OtaRaw, HELLO, bps)。"""
+    log("查找 Bootloader @ %d bps ..." % OTA_BOOT_BAUD)
+    p = open_port(port, OTA_BOOT_BAUD, timeout=0.05)
+    try:
+        raw = OtaRaw(p)
+        raw.drain()
+        hello = wait_bootloader(raw, timeout)
+        return p, raw, hello, OTA_BOOT_BAUD
+    except Exception:
         try:
-            log("尝试 Bootloader @ %d bps ..." % baud)
-            p = open_port(port, baud, timeout=0.05)
-            raw = OtaRaw(p)
-            raw.drain()
-            hello = wait_bootloader(raw, timeout_per_baud)
-            return p, raw, hello, baud
-        except Exception as e:
-            last = e
-            if p is not None:
-                try:
-                    p.close()
-                except Exception:
-                    pass
-    raise TimeoutError("未找到 Bootloader（1M/4M 均无应答）：%s" % last)
+            p.close()
+        except Exception:
+            pass
+        raise
 
 
 def parse_hello(payload, log=print):
@@ -263,16 +256,14 @@ def parse_hello(payload, log=print):
 def ota_update(raw, image, log=None, progress=None):
     if log is None:
         log = print
-    meta = parse_app_meta(image)
-    version = meta["version"]
     if len(image) == 0:
         raise ValueError("镜像文件为空")
     if len(image) > OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" % (len(image), OTA_APP_MAX_SIZE))
     crc = zlib.crc32(image) & 0xFFFFFFFF
-    log("镜像 %d 字节，CRC32=0x%08X，版本=%d" % (len(image), crc, version))
+    log("镜像 %d 字节，CRC32=0x%08X" % (len(image), crc))
 
-    begin = struct.pack("<IIIII", OTA_HW_ID, version, len(image), crc, 0)
+    begin = struct.pack("<IIII", OTA_HW_ID, len(image), crc, 0)
     pages = (len(image) + OTA_PAGE_SIZE - 1) // OTA_PAGE_SIZE
     if progress:
         progress("erase", 0, pages)

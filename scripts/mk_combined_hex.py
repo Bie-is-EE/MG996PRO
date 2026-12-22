@@ -9,10 +9,6 @@ import argparse
 import struct
 import sys
 import zlib
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import app_meta  # noqa: E402
 
 FLASH_BASE = 0x00000000
 BOOT_MAX = 0x2000
@@ -21,20 +17,19 @@ HEADER_SIZE = 256
 APP_OFFSET = 0x2100
 APP_MAX = 0xCF00
 MAGIC = 0x544F474D  # "MGOT"
-HEADER_VERSION = 1
+HEADER_VERSION = 2
 HW_ID = 996
 
 
-def make_header(app, meta):
-    version = meta["version"]
+def make_header(app):
     if len(app) == 0 or len(app) > APP_MAX:
         raise ValueError("App 大小 %d 超出范围 1..%d" % (len(app), APP_MAX))
     h = bytearray(b"\xFF" * HEADER_SIZE)
     crc = zlib.crc32(app) & 0xFFFFFFFF
-    struct.pack_into("<8I", h, 0, MAGIC, HEADER_VERSION, HW_ID, version,
+    struct.pack_into("<7I", h, 0, MAGIC, HEADER_VERSION, HW_ID,
                      len(app), crc, 0, 0)
     hcrc = zlib.crc32(h) & 0xFFFFFFFF
-    struct.pack_into("<I", h, 24, hcrc)
+    struct.pack_into("<I", h, 20, hcrc)
     return bytes(h), crc
 
 
@@ -80,9 +75,7 @@ def main():
         app = f.read()
     if len(boot) > BOOT_MAX:
         raise ValueError("Bootloader %d 字节超过 %d 字节" % (len(boot), BOOT_MAX))
-    meta = app_meta.parse(app)
-
-    header, app_crc = make_header(app, meta)
+    header, app_crc = make_header(app)
     segments = [
         (args.base, boot),
         (args.base + HEADER_OFFSET, header),
@@ -92,8 +85,8 @@ def main():
     print("合并 HEX: %s" % args.output)
     print("  Bootloader: %5d B @ 0x%08X" % (len(boot), args.base))
     print("  描述页    : %5d B @ 0x%08X" % (len(header), args.base + HEADER_OFFSET))
-    print("  ReleaseApp: %5d B @ 0x%08X  CRC32=0x%08X  version=%d" %
-          (len(app), args.base + APP_OFFSET, app_crc, meta["version"]))
+    print("  ReleaseApp: %5d B @ 0x%08X  CRC32=0x%08X" %
+          (len(app), args.base + APP_OFFSET, app_crc))
     return 0
 
 

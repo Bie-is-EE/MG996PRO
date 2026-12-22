@@ -31,8 +31,6 @@
 /* ---- 运行参数(第 2 步之后可以写) ---- */
 static volatile uint8_t s_id     = 1u;
 static volatile uint8_t s_baud   = 6u;      /* 6 = 4 Mbps */
-/* 固件版本：启动时从镜像末尾元数据读取，默认退回编译值。 */
-static uint8_t s_fw_version = DXL_FW_VERSION;
 
 /* ---- 统计 ---- */
 static volatile uint32_t s_frames = 0, s_badcrc = 0, s_unknown = 0;
@@ -226,7 +224,6 @@ volatile uint8_t         g_wd_tripped = 0u;
  * 0=还没写过  1=成功  2=擦除失败  3=写入失败  4=回读不符 */
 
 static void dxl_cfg_load(void);             /* 实现在文件末尾 */
-static void dxl_load_app_version(void);     /* 实现在 dxl_should_reply 之后 */
 static void dxl_reset_goal_limits(void);   /* 实现在文件末尾 */
 static void dxl_reapply_opmode(void);      /* 实现在文件末尾 */
 static void dxl_indirect_defaults(void);   /* 实现在下面 */
@@ -251,7 +248,6 @@ static void dxl_safe_startup_goals(void);  /* 实现在文件末尾 */
 
 void dxl_init(void)
 {
-    dxl_load_app_version();
     /* 先应用 Flash 里保存的配置(ID/波特率/OpMode 等) */
     dxl_cfg_load();
     s_rxlen  = 0;
@@ -513,7 +509,7 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
           case DXL_ADDR_MODEL_INFO + 1u:   *out = (uint8_t)((DXL_MODEL_INFO >> 8) & 0xFFu);  return 1u;
           case DXL_ADDR_MODEL_INFO + 2u:   *out = (uint8_t)((DXL_MODEL_INFO >> 16) & 0xFFu); return 1u;
           case DXL_ADDR_MODEL_INFO + 3u:   *out = (uint8_t)((DXL_MODEL_INFO >> 24) & 0xFFu); return 1u;
-        case DXL_ADDR_FIRMWARE:          *out = s_fw_version;                             return 1u;
+        case DXL_ADDR_FIRMWARE:          *out = DXL_FW_VERSION;                           return 1u;
         case DXL_ADDR_ID:                *out = s_id;                                     return 1u;
         case DXL_ADDR_BAUD_RATE:         *out = s_baud;                                   return 1u;
         case DXL_ADDR_PROTOCOL_TYPE:     *out = DXL_PROTOCOL_TYPE;                        return 1u;
@@ -859,31 +855,6 @@ static uint8_t dxl_should_reply(uint8_t inst)
     return 1u;
 }
 
-/* DXL Firmware Version(6) 必须来自固件镜像本身。
- * App 代码从描述页的 app_size 找到镜像末尾的 MGAV 元数据；描述页里的
- * app_version 只是 Bootloader 的描述字段，烧入工具不能改写寄存器 6。 */
-static void dxl_load_app_version(void)
-{
-    const ota_header_t *h = (const ota_header_t *)OTA_HEADER_ADDR_FLASH;
-
-    s_fw_version = DXL_FW_VERSION;
-    if(h->magic == OTA_HEADER_MAGIC &&
-       h->header_version == OTA_HEADER_VERSION &&
-       h->hw_id == OTA_HW_ID &&
-       h->app_size >= OTA_APP_META_SIZE && h->app_size <= OTA_APP_MAX_SIZE)
-    {
-        ota_app_meta_t meta;
-        memcpy(&meta, (const void *)(OTA_APP_ADDR_FLASH + h->app_size -
-                                    OTA_APP_META_SIZE), sizeof(meta));
-        if(meta.magic == OTA_APP_META_MAGIC &&
-           meta.hw_id == OTA_HW_ID &&
-           meta.version >= 1u && meta.version <= 255u)
-        {
-            s_fw_version = (uint8_t)meta.version;
-        }
-    }
-}
-
 static void dxl_handle(uint8_t *f, uint16_t flen)
 {
     uint8_t  id   = f[4];
@@ -959,7 +930,7 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
             /* PING 状态包参数 3 个(官方): Model LSB, Model MSB, 固件版本 */
             out[0] = (uint8_t)(DXL_MODEL_NUMBER & 0xFFu);
             out[1] = (uint8_t)(DXL_MODEL_NUMBER >> 8);
-            out[2] = s_fw_version;
+            out[2] = DXL_FW_VERSION;
             /* 广播 PING 也要回复 —— Dynamixel Wizard 的扫描就是靠这个:
              * 发 ID=0xFE 的 PING, 总线上每个设备用自己的 ID 应答。
              * 跳过广播的话 Wizard 就扫不到设备。 */

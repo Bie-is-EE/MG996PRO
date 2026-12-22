@@ -7,7 +7,7 @@
  *   0x00002100 - 0x0000EFFF  ~51KB  App 代码
  *   0x0000F000 - 0x0000FFFF  4KB    配置追加日志（保持不动）
  *
- * OTA 走 USART1 TTL 总线，Bootloader 使用 4Mbps 轻量裸协议。
+ * OTA 走 USART1 TTL 总线，Bootloader 使用 1Mbps 轻量裸协议。
  * App 运行态通过 DXL 写 OTA_TRIGGER_ADDR 触发进入 Bootloader。
  ******************************************************************************/
 #ifndef __OTA_H
@@ -26,9 +26,9 @@
 
 /* ---- 描述页 / 标识 ---- */
 #define OTA_HEADER_MAGIC       0x544F474Du   /* "MGOT" */
-#define OTA_HEADER_VERSION     1u
+#define OTA_HEADER_VERSION     2u
 #define OTA_HW_ID              996u         /* 与 DXL Model Information 一致 */
-#define OTA_BOOT_VERSION       0x0101u      /* v1.01：1 Mbps + 版本取自镜像元数据 */
+#define OTA_BOOT_VERSION       0x0102u      /* v1.02：1 Mbps、协议2、无 App 版本字段 */
 
 /* ---- App 侧触发 / 备份寄存器标志（DR1/DR2 留给 FACTORY_RESET 闪灯） ---- */
 #define OTA_TRIGGER_ADDR       159u
@@ -39,8 +39,8 @@
 #define OTA_SYNC0              0xA5u
 #define OTA_SYNC1              0x5Au
 #define OTA_RESP_FLAG          0x80u
-#define OTA_PROTO_VERSION      1u
-#define OTA_MAX_FRAME_PAYLOAD  260u         /* BEGIN 20B / DATA 4+256B */
+#define OTA_PROTO_VERSION      2u
+#define OTA_MAX_FRAME_PAYLOAD  260u         /* BEGIN 16B / DATA 4+256B */
 #define OTA_DATA_PAYLOAD_LEN   (4u + OTA_PAGE_SIZE)
 
 #define OTA_CMD_HELLO          0x01u
@@ -66,34 +66,19 @@ typedef struct
     uint32_t magic;
     uint32_t header_version;
     uint32_t hw_id;
-    uint32_t app_version;
     uint32_t app_size;
     uint32_t app_crc32;
     uint32_t header_crc32;
     uint32_t flags;
-    uint8_t  reserved[OTA_HEADER_SIZE - 32u];
+    uint8_t  reserved[OTA_HEADER_SIZE - 28u];
 } ota_header_t;
 
 typedef struct
 {
     uint32_t hw_id;
-    uint32_t app_version;
     uint32_t app_size;
     uint32_t app_crc32;
     uint32_t flags;
 } ota_begin_t;
-
-/* OTA App .bin 末尾的固件元数据。Bootloader、上位机和 App 都从这里取版本；
- * 烧入工具不再接受外部版本号。 */
-#define OTA_APP_META_MAGIC     0x5641474Du  /* 内存字节 "MGAV" */
-#define OTA_APP_META_SIZE      32u
-typedef struct
-{
-    uint32_t magic;
-    uint32_t version;
-    uint32_t hw_id;
-    uint32_t flags;
-    uint32_t reserved[4];
-} ota_app_meta_t;
 
 #endif /* __OTA_H */
