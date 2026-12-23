@@ -28,7 +28,7 @@
 #define OTA_HEADER_MAGIC       0x544F474Du   /* "MGOT" */
 #define OTA_HEADER_VERSION     2u
 #define OTA_HW_ID              996u         /* 与 DXL Model Information 一致 */
-#define OTA_BOOT_VERSION       0x0103u      /* v1.03：入口检查 + 每次复位救援窗口 */
+#define OTA_BOOT_VERSION       0x0104u      /* v1.04：跳转 App 前关闭 Bootloader 外设 */
 
 /* ---- App 侧触发 / 备份寄存器标志（DR1/DR2 留给 FACTORY_RESET 闪灯） ---- */
 #define OTA_TRIGGER_ADDR       167u

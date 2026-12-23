@@ -22,7 +22,7 @@
 | `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 代码 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 36,908 B，App 区余量约 15.7 KiB。Debug App 占 61,288 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 37,388 B，App 区余量约 15.2 KiB。Debug App 占 61,768 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -74,6 +74,8 @@ Bootloader 与 App 使用不同的 startup：
 2. 读取 App 描述页并校验；App 入口必须是 `0x2100` 处跳入本镜像的 RISC-V JAL，
    且 `0x2104` 向量表首项必须回到 `0x2100`
 3. App 有效且没有升级请求：Bootloader 先开 500 ms 救援窗口
+   - Bootloader 跳转前关闭 USART1、DMA1_Channel5 和 TIM2，清除 NVIC/DMA/USART
+     挂起；App 的 main 早期还会再防御性复位一次，避免循环 RX DMA 写已复用的 RAM
    - 窗口内收到完整、CRC 正确的 HELLO：留在 OTA，上位机可直接升级
    - 窗口内没有 HELLO：跳转到 `0x00002100`
 4. App 无效：进入 OTA，持续等待上位机连接
@@ -104,7 +106,7 @@ App 收到后：
 
 ## 5. Bootloader 协议
 
-串口：USART1 半双工 TTL，固定 **1 Mbps**，协议版本 `2`，Bootloader 版本 `0x0103`，无 ID。
+串口：USART1 半双工 TTL，固定 **1 Mbps**，协议版本 `2`，Bootloader 版本 `0x0104`，无 ID。
 Bootloader 不复用旧 4 Mbps 协议；工具只按 1 Mbps 连接。
 
 ### 5.1 帧格式
@@ -190,7 +192,7 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 36,908 B）：
+实测（Release 37,388 B）：
 
 - 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成

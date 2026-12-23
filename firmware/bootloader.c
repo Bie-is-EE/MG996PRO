@@ -4,6 +4,8 @@
  * 8KB 常驻 Bootloader，位于物理 Flash 0x08000000（代码别名 0x00000000）。
  * 启动后校验 0x08002000 的 App 描述页、App CRC32 和 0x2100 入口跳转布局：
  *   - 描述页有效且没有 OTA 请求：先开一个 1Mbps 救援窗口，再跳转到 App
+ *   - 跳转前必须关闭 USART1/DMA1_Channel5/TIM2 并清理挂起标志，避免
+ *     Bootloader 的循环 RX DMA 在 App 早期继续覆盖 App 的 RAM
  *   - 救援窗口内收到合法 HELLO：停留在 Bootloader 等待升级
  *   - 描述页无效或 App 收到 DXL 升级命令设置了 BKP 标志：进入 OTA
  *
@@ -202,6 +204,32 @@ static void boot_bus_send(const uint8_t *buf, uint16_t len)
     boot_bus_dir_rx();
     boot_delay_us(BOOT_DIR_DELAY_US);
     USART1->CTLR1 |= (1u << 2);           /* 恢复接收 */
+}
+
+/* 跳转 App 前彻底停止 Bootloader 占用的外设。尤其是 Channel5 的循环 RX
+ * DMA：它的目标缓冲区之后会被 App 的 .data/.bss 复用，必须确保没有任何
+ * 在途或挂起的传输。顺序：先断 DMA 请求，再停 DMA，再复位 USART/TIM2，
+ * 最后清 NVIC 挂起和总线方向。 */
+static void boot_bus_deinit(void)
+{
+    USART_DMACmd(USART1, (uint16_t)(USART_DMAReq_Rx | USART_DMAReq_Tx), DISABLE);
+    USART_ITConfig(USART1, USART_IT_IDLE, DISABLE);
+    USART_ITConfig(USART1, USART_IT_RXNE, DISABLE);
+
+    DMA_Cmd(DMA1_Channel5, DISABLE);
+    DMA_DeInit(DMA1_Channel5);
+    DMA_ClearFlag(DMA1_FLAG_GL5);
+
+    USART_DeInit(USART1);
+    TIM_DeInit(TIM2);
+
+    NVIC_DisableIRQ(USART1_IRQn);
+    NVIC_ClearPendingIRQ(USART1_IRQn);
+    NVIC_DisableIRQ(DMA1_Channel5_IRQn);
+    NVIC_ClearPendingIRQ(DMA1_Channel5_IRQn);
+    NVIC_DisableIRQ(TIM2_IRQn);
+    NVIC_ClearPendingIRQ(TIM2_IRQn);
+    boot_bus_dir_rx();
 }
 
 static int boot_rx_byte(uint16_t timeout_us)
@@ -416,6 +444,7 @@ static void boot_jump_app(void)
     app_entry_t entry = (app_entry_t)OTA_APP_ADDR;
 
     __disable_irq();
+    boot_bus_deinit();
     __asm volatile ("fence.i" ::: "memory");
     entry();
     for(;;) { }

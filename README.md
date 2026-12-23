@@ -183,6 +183,8 @@ Bootloader 固定使用 1 Mbps 轻量裸帧协议；版本号由 `firmware/fw_ve
 Release App 当前版本为 2。烧入前会检查 App 入口指令和向量表布局；
 Bootloader 每次正常复位会留 500 ms 救援窗口，窗口内收到合法 HELLO 就留在
 OTA，因此误选明显错误镜像之外、运行后卡死的 App 也能通过 TTL 恢复。
+Bootloader 跳转前会关闭 USART1/DMA1_Channel5/TIM2，App 启动早期再防御性复位，
+避免 Bootloader 的循环 RX DMA 在 App 初始化期间写入已复用的 RAM。
 
 ```bash
 # 首次安装：一次性烧 Bootloader + 合法描述页 + Release App

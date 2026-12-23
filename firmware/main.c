@@ -280,6 +280,32 @@ volatile uint32_t g_loop_cnt       = 0;
 
 
 
+/* Bootloader 跳转前会关闭这些外设；这里在 App 最早阶段再防御性复位一次，
+ * 防止异常交接状态让 Channel5 循环 DMA 继续写已复用的 .data/.bss，
+ * 也避免 TIM2/USART1 遗留中断配置影响后续初始化。 */
+static void handoff_quiesce(void)
+{
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_USART1, ENABLE);
+    RCC_AHBPeriphClockCmd(RCC_AHBPeriph_DMA1, ENABLE);
+
+    USART_DMACmd(USART1, (uint16_t)(USART_DMAReq_Rx | USART_DMAReq_Tx), DISABLE);
+    USART_ITConfig(USART1, USART_IT_IDLE, DISABLE);
+    USART_ITConfig(USART1, USART_IT_RXNE, DISABLE);
+    DMA_Cmd(DMA1_Channel5, DISABLE);
+    DMA_DeInit(DMA1_Channel5);
+    DMA_ClearFlag(DMA1_FLAG_GL5);
+    USART_DeInit(USART1);
+    TIM_DeInit(TIM2);
+
+    NVIC_DisableIRQ(USART1_IRQn);
+    NVIC_ClearPendingIRQ(USART1_IRQn);
+    NVIC_DisableIRQ(DMA1_Channel5_IRQn);
+    NVIC_ClearPendingIRQ(DMA1_Channel5_IRQn);
+    NVIC_DisableIRQ(TIM2_IRQn);
+    NVIC_ClearPendingIRQ(TIM2_IRQn);
+}
+
 int main(void)
 {
     uint32_t last_tick = 0, ms = 0, t;
@@ -313,6 +339,7 @@ int main(void)
 
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1);
     SystemCoreClockUpdate();
+    handoff_quiesce();
     Delay_Init();
 #if USE_BOOT_LOG || APP_MODE_DEBUG
     USART_Printf_Init(115200);   /* WCH-Link 串口桥实测最高 115200 */

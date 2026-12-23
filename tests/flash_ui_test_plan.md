@@ -1,6 +1,6 @@
 # MG996Pro 烧录/DXL 上位机测试计划
 
-适用范围：`flash_ui/` 浏览器服务、Release 固件、固定 1 Mbps 的协议 2 Bootloader（版本 `0x0103`）。
+适用范围：`flash_ui/` 浏览器服务、Release 固件、固定 1 Mbps 的协议 2 Bootloader（版本 `0x0104`）。
 
 ## 前提
 
@@ -61,8 +61,8 @@
    不进入擦除；开始升级按钮恢复可点击，状态显示“失败/升级未开始”，不能停在“升级中”。
 3. 选回 Release `.bin`。
 4. 当前固件版本 2，点击“开始升级”。
-5. 观察日志：DXL 触发、1 Mbps Bootloader、`proto=2`、`ver=0x0103`、
-   擦除、145 页发送、校验、重启。
+5. 观察日志：DXL 触发、1 Mbps Bootloader、`proto=2`、`ver=0x0104`、
+   擦除、147 页发送、校验、重启。
 6. 升级成功后页面自动重读设备，Firmware Version 应为 2（来自 DXL 寄存器 6）。
 7. 将 `firmware/fw_version.h` 改为 3 并重新编译；页面仍不显示镜像版本，
    升级完成后设备寄存器 6 应为 3（验证版本来自固件编译常量）。
@@ -70,7 +70,7 @@
 9. 烧 Bootloader only 使 App 无效，勾选“直接连接 Bootloader”，
    用 `--no-trigger` 等价路径完成升级并重新显示版本。
 10. 救援窗口：勾选“直接连接 Bootloader”开始升级，再在 8 秒等待期内复位/上电设备；
-    Bootloader 应在 500 ms 窗口内应答并完成升级，日志显示 `ver=0x0103`。
+    Bootloader 应在 500 ms 窗口内应答并完成升级，日志显示 `ver=0x0104`。
     App 入口/向量表无效时会直接停在 Bootloader，无需抢窗口。
 11. 入口/向量表检查拒绝明显错误文件；Bootloader END 对自洽 CRC 的错误镜像返回
     `BAD_IMAGE (9)`，设备保持 Bootloader，可重新升级修复。
