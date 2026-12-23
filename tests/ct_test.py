@@ -692,6 +692,114 @@ def test_custom_regs(d):
           bad == 0 and state() == defaults, "错误=%d" % bad)
 
 
+def test_write_transactions(d):
+    print("\n=== Y 多字节写入事务 / OTA 触发边界 ===")
+    d.write(64, [0]); time.sleep(0.15)
+
+    before = rd(d, 32, 2)
+    e = d.write(32, [150, 1])
+    after = rd(d, 32, 2)
+    check("Y", "WRITE 多字节失败不落半值",
+          e == 6 and before is not None and before == after,
+          "err=%s before=%s after=%s" % (e, before, after))
+
+    before = rd(d, 32, 2)
+    param = bytes([32, 0, 2, 0]) + bytes([1, 150, 1])
+    d.xfer(frame(0xFE, 0x83, param), 0.1)
+    time.sleep(0.05)
+    after = rd(d, 32, 2)
+    check("Y", "SYNC_WRITE 失败不落半值",
+          before is not None and before == after,
+          "before=%s after=%s" % (before, after))
+
+    before = rd(d, 32, 2)
+    bw = bytes([1, 32, 0, 2, 0, 150, 1])
+    d.xfer(frame(0xFE, 0x93, bw), 0.15)
+    time.sleep(0.05)
+    after = rd(d, 32, 2)
+    check("Y", "BULK_WRITE 失败不落半值",
+          before is not None and before == after,
+          "before=%s after=%s" % (before, after))
+
+    before = rd(d, 32, 2)
+    d.xfer(frame(1, 0x04, bytes([32, 0, 150, 1])), 0.1)
+    p, _ = d.xfer(frame(1, 0x05), 0.2)
+    after = rd(d, 32, 2)
+    e = p[8] if p is not None else None
+    check("Y", "ACTION 失败不落半值",
+          e == 6 and before is not None and before == after,
+          "err=%s before=%s after=%s" % (e, before, after))
+
+    d.write(65, [0]); time.sleep(0.05)
+    led_before = rd(d, 65, 1)
+    wd_before = rd(d, 98, 1)
+    wr(d, 168, 65, 2)
+    wr(d, 170, 98, 2)
+    e = d.write(224, [1, 200])
+    time.sleep(0.05)
+    led_after = rd(d, 65, 1)
+    wd_after = rd(d, 98, 1)
+    check("Y", "间接写入失败不落半值",
+          e == 6 and led_before is not None and led_before == led_after and
+          wd_before == wd_after,
+          "err=%s LED %s→%s BW %s→%s" %
+          (e, led_before, led_after, wd_before, wd_after))
+    wr(d, 168, 224, 2)
+    wr(d, 170, 225, 2)
+    wr(d, 224, 0, 1)
+    wr(d, 225, 0, 1)
+    d.write(65, [0]); time.sleep(0.05)
+
+    e = d.write(165, [0, 0, 1])
+    time.sleep(0.8)
+    check("Y", "WRITE 跨 167 但整帧失败不触发 OTA",
+          e == 4 and d.ping() and rd(d, 167, 1) == 0,
+          "err=%s ping=%s ota=%s" % (e, d.ping(), rd(d, 167, 1)))
+
+    e = d.write(166, [0, 1])
+    time.sleep(0.8)
+    check("Y", "WRITE 覆盖 167 但前字节非法不触发 OTA",
+          e == 4 and d.ping() and rd(d, 167, 1) == 0,
+          "err=%s ping=%s ota=%s" % (e, d.ping(), rd(d, 167, 1)))
+
+    # SYNC/BULK 的 OTA 触发也必须以整段成功为前提
+    param = bytes([165, 0, 3, 0]) + bytes([1, 0, 0, 1])
+    d.xfer(frame(0xFE, 0x83, param), 0.1)
+    time.sleep(0.8)
+    check("Y", "SYNC_WRITE 跨 167 但含错误字节不触发 OTA",
+          d.ping() and rd(d, 167, 1) == 0,
+          "ping=%s ota=%s" % (d.ping(), rd(d, 167, 1)))
+
+    bw = bytes([1, 165, 0, 3, 0, 0, 0, 1])
+    d.xfer(frame(0xFE, 0x93, bw), 0.15)
+    time.sleep(0.8)
+    check("Y", "BULK_WRITE 覆盖 167 但前字节非法不触发 OTA",
+          d.ping() and rd(d, 167, 1) == 0,
+          "ping=%s ota=%s" % (d.ping(), rd(d, 167, 1)))
+
+    # OTA 地址在前，后续字节报错：也不能先触发再报错
+    e = d.write(167, [1, 63])
+    time.sleep(0.8)
+    check("Y", "WRITE 先写 167 再遇错不触发 OTA",
+          e == 6 and d.ping() and rd(d, 167, 1) == 0,
+          "err=%s ping=%s ota=%s" % (e, d.ping(), rd(d, 167, 1)))
+
+    param = bytes([167, 0, 2, 0]) + bytes([1, 1, 63])
+    d.xfer(frame(0xFE, 0x83, param), 0.1)
+    time.sleep(0.8)
+    check("Y", "SYNC_WRITE 先写 167 再遇错不触发 OTA",
+          d.ping() and rd(d, 167, 1) == 0,
+          "ping=%s ota=%s" % (d.ping(), rd(d, 167, 1)))
+
+    bw = bytes([1, 167, 0, 2, 0, 1, 63])
+    d.xfer(frame(0xFE, 0x93, bw), 0.15)
+    time.sleep(0.8)
+    check("Y", "BULK_WRITE 先写 167 再遇错不触发 OTA",
+          d.ping() and rd(d, 167, 1) == 0,
+          "ping=%s ota=%s" % (d.ping(), rd(d, 167, 1)))
+    d.write(64, [0]); time.sleep(0.15)
+
+
 def test_identity(d):
     print("\n=== S ID / Secondary ID / Baud Rate(8) ===")
     d.write(64, [0]); time.sleep(0.1)
@@ -1323,6 +1431,7 @@ def main():
     test_flash_log(d)
     test_identity(d)
     test_custom_regs(d)
+    test_write_transactions(d)
     final_cleanup(d)
 
     print("\n=== 保护动作类测试(本轮按要求跳过) ===")

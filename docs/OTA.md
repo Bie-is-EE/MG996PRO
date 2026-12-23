@@ -22,7 +22,7 @@
 | `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 代码 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 37,628 B，App 区余量约 15.0 KiB。Debug App 占 61,768 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 37,976 B，App 区余量约 14.7 KiB。Debug App 占 61,768 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -93,6 +93,10 @@ App 新增一个非标准 RAM 地址：
 - 地址：`167`（`0xA7`）
 - 写入值：`1`
 - 其他值返回 `Data Limit`
+- 只有整帧 DXL 写入成功且确实写到地址 167=1 时才真正触发；如果同一帧里还有
+  165/166 等非法字节，整帧失败，扭矩和 Bootloader 请求都不会变化
+- 上位机工具的普通写入接口拒绝任何覆盖 167 的写区间；如果写入超时且探测到
+  Bootloader HELLO，会提示可能已进入升级模式，而不是继续重试普通 DXL 写
 
 App 收到后：
 
@@ -192,7 +196,7 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 37,628 B）：
+实测（Release 37,976 B）：
 
 - 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成

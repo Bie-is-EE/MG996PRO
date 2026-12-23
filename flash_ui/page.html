@@ -936,7 +936,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       const {addr, size} = rawParams();
       const value = parseNum($("rawValue").value);
       if (value < 0 || value >= Math.pow(256, size)) throw new Error("数值超出 " + size + " 字节范围");
-      if (addr === 167) throw new Error("地址 167 会触发 OTA，请在“固件升级”页操作");
+      if (addr <= 167 && addr + size > 167) throw new Error("写入区间覆盖地址 167（会触发 OTA），请在“固件升级”页操作");
       const d = S.selected;
       $("rawResult").textContent = "写入中 ...";
       const res = await postJSON("/api/raw/write", {port:$("portSel").value, id:d.id, baud:d.baud, address:addr, size:size, value:value});

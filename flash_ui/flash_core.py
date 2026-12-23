@@ -55,6 +55,10 @@ class DxlError(RuntimeError):
     pass
 
 
+class DxlTimeout(DxlError):
+    pass
+
+
 def crc16_dxl(data):
     c = 0
     for b in data:
@@ -235,7 +239,7 @@ def _write_once(ser, dxl_id, addr, data, timeout=DXL_TIMEOUT):
                                bytes([addr & 0xFF, (addr >> 8) & 0xFF]) + data),
                 dxl_id, timeout)
     if pkt is None:
-        raise DxlError("DXL WRITE 超时")
+        raise DxlTimeout("DXL WRITE 超时")
     err = pkt[8]
     if err:
         raise DxlError("DXL WRITE 返回错误 0x%02X" % err)
@@ -346,6 +350,29 @@ def read_register(path, dxl_id, baud, addr, size, retries=3):
     raise DxlError(str(last) if last else "读取寄存器失败")
 
 
+def _bootloader_alive(ser):
+    """在不关闭端口的情况下临时切到 Bootloader 波特率探测 HELLO。"""
+    old_baud = ser.baudrate
+    old_timeout = ser.timeout
+    try:
+        ser.baudrate = ota_lib.OTA_BOOT_BAUD
+        ser.timeout = 0.02
+        ser.reset_input_buffer()
+        raw = ota_lib.OtaRaw(ser)
+        raw.drain()
+        raw.request(ota_lib.OTA_CMD_HELLO, timeout=0.18, retries=1)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            ser.baudrate = old_baud
+            ser.timeout = old_timeout
+            ser.reset_input_buffer()
+        except Exception:
+            pass
+
+
 def write_register(path, dxl_id, baud, addr, size, value, retries=3):
     addr = int(addr)
     size = int(size)
@@ -356,8 +383,10 @@ def write_register(path, dxl_id, baud, addr, size, value, retries=3):
         raise DxlError("写入长度只能是 1/2/4 字节")
     if value < 0 or value >= (1 << (8 * size)):
         raise DxlError("数值超出 %d 字节范围" % size)
-    if addr == 167:
-        raise DxlError("地址 167 会触发 OTA，请在『固件升级』页触发")
+    try:
+        ota_lib.check_dxl_write_range(addr, size)
+    except ValueError as e:
+        raise DxlError(str(e))
     data = value.to_bytes(size, "little")
     last = None
     try:
@@ -372,17 +401,27 @@ def write_register(path, dxl_id, baud, addr, size, value, retries=3):
                     raise
                 except Exception as e:
                     raise DxlError("检查 Torque Enable 失败：%s" % e)
-            for _ in range(max(1, retries)):
+            attempts = max(1, retries)
+            for attempt in range(attempts):
                 try:
                     _write_once(ser, dxl_id, addr, data)
                     if addr in (7, 8):
                         # ID/Baud 修改后设备状态会变化，稍等配置保存。
                         time.sleep(0.25)
                     return
+                except DxlTimeout as e:
+                    # 旧版固件上，覆盖 167 的普通写可能在报错前误触发 OTA。
+                    # 重试前先确认真机是否已经进入 Bootloader，避免继续对着
+                    # 1 Mbps 的 Bootloader 重复发送 DXL WRITE。
+                    if attempt + 1 < attempts and _bootloader_alive(ser):
+                        raise DxlError(
+                            "DXL WRITE 超时且检测到 Bootloader：设备可能已误进"
+                            "固件升级模式，请到“固件升级”页或重新上电/复位后恢复")
+                    last = e
                 except Exception as e:
                     last = e
-                    ser.reset_input_buffer()
-                    time.sleep(0.03)
+                ser.reset_input_buffer()
+                time.sleep(0.03)
     except DxlError:
         raise
     except Exception as e:

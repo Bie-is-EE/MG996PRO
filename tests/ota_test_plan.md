@@ -18,7 +18,7 @@ export MG996PRO_PORT=/dev/serial/by-id/...
 python3 tests/ct_test.py
 ```
 
-要求 316 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
+要求 328 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
 说明：`Firmware Version(6)` 直接来自 `firmware/fw_version.h` 的编译常量；
@@ -28,6 +28,7 @@ A 组把它与源码中的 `MG_FW_VERSION` 精确比较，并检查广播 PING �
 ## Bootloader 握手
 
 1. App 正常运行，执行 DXL 写地址 167=1；或先烧 Bootloader、App 无效时直接上电。
+   - 另测 `WRITE addr=165,data=[0,0,1]` 和 `addr=166,size=2,value=0x0100`：必须返回错误且不进入 Bootloader；只有整帧成功的 167=1 才触发。
 2. 以固定 1 Mbps 发送 HELLO。
 3. 检查返回：protocol=2、bootloader_version=`0x0104`、hw_id=996、
    max_app_size=52992、app_valid=1。
@@ -64,8 +65,8 @@ python3 scripts/ota.py \
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
 - Bootloader HELLO protocol=2、版本 `0x0104`、app_valid=1（App 有效、由触发进入）
-- 镜像为普通 Release .bin（当前 37,628 B，无尾部元数据）
-- 发送 147 页完成
+- 镜像为普通 Release .bin（当前 37,976 B，无尾部元数据）
+- 发送 149 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
 - OTA 日志不显示镜像版本，也不传输 App 版本
@@ -83,7 +84,7 @@ python3 scripts/ota.py \
 
 - 让 App 触发进入 Bootloader
 - BEGIN 使用错误的 app_crc32（正确值 xor 1）
-- 发送完整 147 页，END 必须返回 `CRC_ERR (8)`
+- 发送完整 149 页，END 必须返回 `CRC_ERR (8)`
 - 描述页不得变为有效；随后用正确镜像重新 OTA 成功
 
 本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。
@@ -120,7 +121,7 @@ python3 scripts/ota.py \
 - 反汇编确认 Bootloader 跳到 0x2100 前调用 `USART_DeInit`/`DMA_DeInit`/`TIM_DeInit`
   并清 NVIC；App `main` 开头包含同一组复位调用。
 
-本机实测：全量回归 316 PASS；Bootloader/App 反汇编路径确认包含上述清理。
+本机实测：全量回归 328 PASS；Bootloader/App 反汇编路径确认包含上述清理。
 
 ## 中断/掉电恢复
 

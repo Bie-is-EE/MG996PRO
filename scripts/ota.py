@@ -64,6 +64,18 @@ STATUS = {
 }
 
 
+def check_dxl_write_range(addr, size, allow_ota=False):
+    """普通 DXL 写入不能覆盖 OTA 触发地址；升级流程内部才允许显式触发。"""
+    addr = int(addr)
+    size = int(size)
+    if size <= 0:
+        raise ValueError("写入长度必须大于 0")
+    if (not allow_ota) and addr <= OTA_TRIGGER_ADDR < addr + size:
+        raise ValueError(
+            "写入区间 %d..%d 覆盖 OTA 触发地址 %d；不能通过普通写入触发升级" %
+            (addr, addr + size - 1, OTA_TRIGGER_ADDR))
+
+
 def crc16_dxl(data):
     c = 0
     for b in data:
@@ -145,6 +157,7 @@ def read_dxl_status(port, timeout=0.3):
 
 def send_ota_trigger(port, dxl_id, app_baud, verbose=True):
     """写 DXL 地址 167=1。App 不在线/波特率不对时返回 False，不视为致命错误。"""
+    check_dxl_write_range(OTA_TRIGGER_ADDR, 1, allow_ota=True)
     if verbose:
         print("发送 DXL OTA 触发：id=%d addr=%d baud=%d" % (dxl_id, OTA_TRIGGER_ADDR, app_baud))
     port.reset_input_buffer()

@@ -59,6 +59,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
   | X | 自定义 RAM 参数 | 148~155 默认值、写读回、范围校验；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
+| Y | 多字节写入事务 / OTA 边界 | WRITE/SYNC/BULK/ACTION/间接写入失败不留半值；跨 167 但整帧失败的写不触发 OTA |
   | Z | 最终清理 | FACTORY_RESET 自动重启后 ID/模式/扭矩/默认值正确 |
 | V | 保护动作类 | **本轮跳过**（见第 5 节） |
 
@@ -136,6 +137,15 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 - EEPROM 修改后立即 Torque Enable=1：保存应推迟到 Torque=0；关闭扭矩后保存成功
 - 配置保存进行期间 Torque Enable=1：写请求成功但暂时保持关闭，保存结束后才使能
 - 保存期间切模式/REBOOT/Factory Reset/OTA/Bus Watchdog 应取消延后使能
+
+### Y 多字节写入事务 / OTA 边界
+
+- WRITE 地址 32 数据 `[150,1]`：高字节越界返回 DATA_LIMIT，低字节不得写入
+- SYNC_WRITE、BULK_WRITE、REG_WRITE+ACTION 用同样的半合法多字节数据，验证全部回滚
+- Indirect Data 一次写两个映射目标，第二个非法时第一个目标也不能生效
+- 写入地址 165/166 覆盖 167 的帧返回错误，设备仍停留在 App，不进入 Bootloader
+- SYNC/BULK 覆盖 167 但含非法字节时同样不触发 OTA
+- 167 字节在前、后续字节非法时同样不触发 OTA（WRITE/SYNC/BULK）
 
 ## 5. 本轮跳过的保护动作测试
 

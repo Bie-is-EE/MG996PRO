@@ -826,8 +826,12 @@ static int32_t dxl_position_now(void)
 }
 
 /* 前向声明: dxl_handle 里会调用(定义在文件后半部分) */
-static uint8_t dxl_table_set(uint16_t addr, uint8_t val);
 static void    dxl_apply_goals(uint16_t addr, uint16_t n);
+static void    dxl_tx_begin(void);
+static void    dxl_tx_segment(uint16_t addr, uint16_t len);
+static void    dxl_tx_byte(uint32_t addr, uint8_t val);
+static void    dxl_tx_abort(uint8_t err);
+static uint8_t dxl_tx_end(void);
 
 /* ---- P2: Status Return Level(68) 语义 ----
  *   0 = 除 PING 外一律不回
@@ -953,7 +957,7 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
         case DXL_INST_WRITE:
         {
             uint16_t addr, k, n;
-            uint8_t  err = 0u;
+            uint8_t  err;
 
             /* LEN = 1(INST) + 2(ADDR) + N(DATA) + 2(CRC) -> plen = 2 + N */
             if(plen < 3u)                    /* 至少 2 字节地址 + 1 字节数据 */
@@ -964,18 +968,19 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
             addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
             n    = (uint16_t)(plen - 2u);
 
+            dxl_tx_begin();
+            dxl_tx_segment(addr, n);
             for(k = 0; k < n; k++)
             {
-                uint8_t e = dxl_table_set((uint16_t)(addr + k), param[2 + k]);
-                if(e != 0u) { err = e; }     /* 记录第一个/最后一个错误, 继续写完 */
+                dxl_tx_byte((uint32_t)addr + k, param[2 + k]);
             }
-
-            /* 整组字节写完后才把目标值应用到控制环。必须在 for 之后:
-             * 多字节寄存器按字节写入, 中途的中间值不能拿去驱动电机 */
-            if(err == 0u) { dxl_apply_goals(addr, n); }
-
-            /* 广播写不回状态包; Status Return Level 也决定要不要回 */
-            if(id != DXL_BROADCAST_ID && dxl_should_reply(inst)) { dxl_send(id, err, 0, 0u); }
+            /* 先验证整帧，全部通过后才统一提交；任一半途错误不会留下覆盖值。
+             * 多字节寄存器与 Indirect Data 的目标值在 dxl_tx_end() 中统一应用。 */
+            err = dxl_tx_end();
+            if(id != DXL_BROADCAST_ID && dxl_should_reply(inst))
+            {
+                dxl_send(id, err, 0, 0u);
+            }
             break;
         }
         /* -------------------- Sync Write (0x83) --------------------
@@ -985,13 +990,13 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
         case DXL_INST_SYNC_WRITE:
         {
             uint16_t addr, len, p, k;
-            uint8_t  err = 0u;
 
             if(plen < 4u) { break; }
             addr = (uint16_t)(param[0] | ((uint16_t)param[1] << 8));
             len  = (uint16_t)(param[2] | ((uint16_t)param[3] << 8));
             if(len == 0u || len > 32u) { break; }
 
+            dxl_tx_begin();
             p = 4u;
             while((uint16_t)(p + 1u + len) <= plen)
             {
@@ -999,27 +1004,27 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                 /* 只处理自己; 广播 ID 也接受 */
                 if((did == s_id) || (did == DXL_BROADCAST_ID))
                 {
+                    dxl_tx_segment(addr, len);
                     for(k = 0; k < len; k++)
                     {
-                        uint8_t e = dxl_table_set((uint16_t)(addr + k), param[p + 1u + k]);
-                        if(e != 0u) { err = e; }
+                        dxl_tx_byte((uint32_t)addr + k, param[p + 1u + k]);
                     }
-                    if(err == 0u) { dxl_apply_goals(addr, len); }
                 }
                 p = (uint16_t)(p + 1u + len);
             }
-            s_unknown += 0u;   /* 广播, 不回包 */
+            if(p != plen) { dxl_tx_abort(DXL_ERR_DATA_LENGTH); }
+            (void)dxl_tx_end();   /* 广播指令, 不回包 */
+            s_unknown += 0u;
             break;
         }
-
         /* -------------------- Bulk Write (0x93) --------------------
          * 参数: [ID1 ADDR_L ADDR_H LEN_L LEN_H DATA(LEN1)] [ID2 ...] ...
          * 每个设备可以写不同的地址和长度。广播指令, 不回状态包。 */
         case DXL_INST_BULK_WRITE:
         {
             uint16_t p = 0u;
-            uint8_t  err = 0u;
 
+            dxl_tx_begin();
             while((uint16_t)(p + 5u) <= plen)
             {
                 uint8_t  did  = param[p];
@@ -1027,23 +1032,31 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                 uint16_t len  = (uint16_t)(param[p+3] | ((uint16_t)param[p+4] << 8));
                 uint16_t k;
 
-                if(len == 0u || len > 32u) { break; }
-                if((uint16_t)(p + 5u + len) > plen) { break; }
+                if(len == 0u || len > 32u)
+                {
+                    dxl_tx_abort(DXL_ERR_DATA_LENGTH);
+                    break;
+                }
+                if((uint16_t)(p + 5u + len) > plen)
+                {
+                    dxl_tx_abort(DXL_ERR_DATA_LENGTH);
+                    break;
+                }
 
                 if((did == s_id) || (did == DXL_BROADCAST_ID))
                 {
+                    dxl_tx_segment(addr, len);
                     for(k = 0; k < len; k++)
                     {
-                        uint8_t e = dxl_table_set((uint16_t)(addr + k), param[p + 5u + k]);
-                        if(e != 0u) { err = e; }
+                        dxl_tx_byte((uint32_t)addr + k, param[p + 5u + k]);
                     }
-                    if(err == 0u) { dxl_apply_goals(addr, len); }
                 }
                 p = (uint16_t)(p + 5u + len);
             }
+            if(p != plen) { dxl_tx_abort(DXL_ERR_DATA_LENGTH); }
+            (void)dxl_tx_end();   /* 广播指令, 不回包 */
             break;
         }
-
         /* -------------------- Sync Read (0x82) --------------------
          * 参数: ADDR_L ADDR_H  LEN_L LEN_H  ID1 ID2 ID3 ...
          * 手册: "Status Packet will be returned in order, according to
@@ -1150,22 +1163,22 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
          * 【广播 ACTION】, 所有舵机同时开始动 —— 真正的同步启动。 */
         case DXL_INST_ACTION:
         {
+            uint8_t err = 0u;
             if(s_reg_valid)
             {
                 uint16_t k;
-                uint8_t  err = 0u;
+                dxl_tx_begin();
+                dxl_tx_segment(s_reg_addr, s_reg_len);
                 for(k = 0; k < s_reg_len; k++)
                 {
-                    uint8_t e = dxl_table_set((uint16_t)(s_reg_addr + k), s_reg_data[k]);
-                    if(e != 0u) { err = e; }
+                    dxl_tx_byte((uint32_t)s_reg_addr + k, s_reg_data[k]);
                 }
-                if(err == 0u) { dxl_apply_goals(s_reg_addr, s_reg_len); }
+                err = dxl_tx_end();
                 s_reg_valid = 0u;
             }
-            if(id != DXL_BROADCAST_ID) { dxl_send(id, 0u, 0, 0u); }
+            if(id != DXL_BROADCAST_ID) { dxl_send(id, err, 0, 0u); }
             break;
         }
-
         /* FACTORY_RESET (0x06): 恢复本工程出厂默认并自动重启。
          * 官方参数:
          *   0xFF = 复位所有; 0x01 = 除 ID 外全部复位;
@@ -1623,81 +1636,74 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
       }
 }
 
-/* ---------------- 写入控制表 ----------------
- * 返回官方错误码(0 = 成功):
- *   未定义地址           -> 0x04 DATA_RANGE
- *   只读寄存器           -> 0x07 ACCESS
- *   EEPROM 且 Torque 开  -> 0x07 ACCESS (ROM Lock)
- *   超出寄存器范围       -> 0x06 DATA_LIMIT
- * 只做字节级写入; 多字节寄存器(如 Goal Position)由主机按宽度一次写完,
- * 每个字节各自落到 s_ct_ovr[], 读回来就是完整值。
+/* ---------------- 事务式写入 ----------------
+ * 所有 WRITE/SYNC_WRITE/BULK_WRITE/ACTION 先把本帧要写的目标地址和值收集起来，
+ * 完整验证地址、权限、ROM Lock、范围和映射目标后，再按原顺序统一提交。
+ * 任一字节失败则整帧不生效，避免多字节寄存器留下半写值或误触发 OTA。
+ * Indirect Data 的目标在收集阶段解析；本帧内对 Indirect Address 的修改用影子
+ * 映射跟踪。OTA(167=1) 只在整帧成功且确实写到 167 时执行。
  */
-static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
+#define DXL_TX_ITEMS_MAX 64u
+#define DXL_TX_SEGS_MAX  32u
+#define DXL_TX_FLAG_DATA_RAM 0x01u  /* 间接自映射到 224~251: 直接写 RAM */
+#define DXL_TX_FLAG_INDIRECT 0x02u  /* 目标来自 Indirect Data */
+
+typedef struct {
+    uint16_t addr;
+    uint8_t  val;
+    uint8_t  flags;
+} dxl_tx_item_t;
+
+typedef struct {
+    uint16_t addr;
+    uint16_t len;
+    uint8_t  first;            /* 本段第一个 item 在 items[] 中的下标 */
+} dxl_tx_seg_t;
+
+typedef struct {
+    dxl_tx_item_t items[DXL_TX_ITEMS_MAX];
+    dxl_tx_seg_t  segs[DXL_TX_SEGS_MAX];
+    uint8_t map[56];           /* Indirect Address 1..28 的影子 */
+    uint8_t item_n;
+    uint8_t seg_n;
+    uint8_t torque;            /* 按本事务顺序模拟的 Torque Enable */
+    uint8_t ota;               /* 1 = 本帧成功写入 167=1 */
+    uint8_t error;             /* 0 = 整帧可提交 */
+} dxl_tx_t;
+
+static dxl_tx_t s_wtx;
+
+static uint8_t dxl_tx_validate(uint16_t addr, uint8_t val)
 {
     /* 官方 Secondary ID 语义: 副 ID 只能修改 RAM 区, 不能修改 EEPROM。 */
-    if((s_req_secondary != 0u) && (addr < 64u))
-    {
-        return DXL_ERR_ACCESS;
-    }
+    if((s_req_secondary != 0u) && (addr < 64u)) { return DXL_ERR_ACCESS; }
 
-    /* 【OTA】写入 167 = 1：先关扭矩，等状态包发出后复位进入 Bootloader。
-     * 地址 167 不是标准寄存器，未写入覆盖层，也不参与 EEPROM 落盘。 */
+    /* 写 167=1 只登记 OTA 意图；关扭矩/复位要等整帧成功后再执行。 */
     if(addr == OTA_TRIGGER_ADDR)
     {
-        if(val != 1u) { return DXL_ERR_DATA_LIMIT; }
-        s_cfg_torque_pending = 0u;
-        ctrl_set_enable(0u);
-        s_ota_reboot_req = 1u;
-        return 0u;
+        return (val == 1u) ? 0u : DXL_ERR_DATA_LIMIT;
     }
 
     /* 手册: Bus Watchdog 超时后, Goal 值(100/102/104/116) 变为只读,
      * 写入返回 Data Range Error。写 Bus Watchdog(98)=0 可清除该状态。 */
     if(g_wd_tripped != 0u)
     {
-        if((addr >= 100u && addr <= 103u) ||   /* Goal PWM / Goal Current */
-           (addr >= 104u && addr <= 107u) ||   /* Goal Velocity */
-           (addr >= 116u && addr <= 119u))     /* Goal Position */
+        if((addr >= 100u && addr <= 103u) ||
+           (addr >= 104u && addr <= 107u) ||
+           (addr >= 116u && addr <= 119u))
         {
             return DXL_ERR_DATA_RANGE;
-        }
-    }
-    /* ---- Indirect Data(224~251) 写转发 ----
-     * 写到 Indirect Data N 等于写到 Indirect Address N 指向的地址。
-     * 目标为 224~251 时直接写对应 Indirect Data 的 RAM 字节，
-     * 支持官方默认自映射(Indirect Data 区可当普通 RAM)。
-     * 其余合法性(是否可写/ROM Lock)由转发后的那次调用自己判断。 */
-    if(addr >= 224u && addr <= 251u)
-    {
-        uint16_t tgt = (uint16_t)(ct_read_le((uint16_t)(168u + 2u * (addr - 224u)), 2u) & 0xFFFFu);
-        if(tgt >= 224u && tgt <= 251u)
-        {
-            s_ct_ovr[tgt] = val;
-            ct_mark(tgt);
-            return 0u;
-        }
-        if(tgt < 64u || tgt > 251u) { return DXL_ERR_DATA_RANGE; }
-        {
-            uint8_t e = dxl_table_set(tgt, val);
-            if(e == 0u) { dxl_apply_goals(tgt, 1u); }
-            return e;
         }
     }
     if(addr >= 256u || (ct_attr[addr] & 1u) == 0u) { return DXL_ERR_DATA_RANGE; }
     if((ct_attr[addr] & 2u) == 0u)                 { return DXL_ERR_ACCESS; }
 
-    /* EEPROM 区(0~63): Torque Enable=1 时锁定 */
-    if(addr < 64u)
-    {
-        uint8_t te = 0u;
-        (void)dxl_table_get(DXL_ADDR_TORQUE_ENABLE, &te);
-        if(te != 0u) { return DXL_ERR_ACCESS; }
-    }
+    /* EEPROM 区(0~63): 按本事务顺序模拟的 Torque=0 才允许 */
+    if((addr < 64u) && (s_wtx.torque != 0u)) { return DXL_ERR_ACCESS; }
 
-    /* Indirect Address 1..28 的目标只能是 RAM 区 64~251。
-     * 16 位值高字节恒为 0，低字节范围 64~251。 */
     if(addr >= 168u && addr <= 223u)
     {
+        /* 目标只能是 RAM 区 64~251；16 位值高字节恒为 0，低字节范围 64~251。 */
         if((addr & 1u) == 0u)
         {
             if(val < 64u || val > 251u) { return DXL_ERR_DATA_LIMIT; }
@@ -1718,26 +1724,143 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
         case DXL_ADDR_OP_MODE:       if(val > 16u)             { return DXL_ERR_DATA_LIMIT; } break;
         case DXL_ADDR_PROTOCOL_TYPE: if(val < 2u || val > 22u) { return DXL_ERR_DATA_LIMIT; } break;
         case DXL_ADDR_TEMP_LIMIT:    if(val > 100u)            { return DXL_ERR_DATA_LIMIT; } break;
-        /* Max/Min Voltage Limit 是 16 位寄存器(范围 30~150，即高字节恒为 0)。
-         * 不能像单字节寄存器那样对高字节也要求 30~150：写完整两字节时
-         * 高字节是 0，会被误判为 DATA_LIMIT。只检查低字节范围、高字节必须为 0。 */
-        case 32u: case 34u:          /* Max/Min Voltage Limit 低字节: 30~150 */
-                                     if(val < 30u || val > 150u) { return DXL_ERR_DATA_LIMIT; } break;
-        case 33u: case 35u:          /* Max/Min Voltage Limit 高字节: 恒为 0 */
-                                     if(val != 0u) { return DXL_ERR_DATA_LIMIT; } break;
-        case 36u: case 37u:          /* PWM Limit: 0~885 */
-                                     break;
+        /* Max/Min Voltage Limit: 低字节 30~150，高字节恒为 0。 */
+        case 32u: case 34u:          if(val < 30u || val > 150u) { return DXL_ERR_DATA_LIMIT; } break;
+        case 33u: case 35u:          if(val != 0u)             { return DXL_ERR_DATA_LIMIT; } break;
+        case 36u: case 37u:          break;                       /* PWM Limit: 0~885 */
         /* Secondary ID(12): 0~252 启用, 253~255 关闭; 允许写任意字节。 */
-        case 64u: case 65u:                                    /* Torque Enable / LED */
-                                     if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
-          case 68u: /* Status Return Level */
-                                       if(val > 2u)              { return DXL_ERR_DATA_LIMIT; } break;
-          case 148u: /* Deadzone enable */
-                                       if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
-          case 153u: case 154u: case 155u: /* Integral limits: 0..100% */
-                                       if(val > 100u)            { return DXL_ERR_DATA_LIMIT; } break;
-          default: break;
+        case 64u: case 65u:          if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
+        case 68u:                    if(val > 2u)              { return DXL_ERR_DATA_LIMIT; } break;
+        case 148u:                   if(val > 1u)              { return DXL_ERR_DATA_LIMIT; } break;
+        case 153u: case 154u: case 155u:
+                                     if(val > 100u)            { return DXL_ERR_DATA_LIMIT; } break;
+        case DXL_ADDR_BUS_WATCHDOG:  if(val > 127u)            { return DXL_ERR_DATA_LIMIT; } break;
+        default: break;
     }
+    return 0u;
+}
+
+static void dxl_tx_begin(void)
+{
+    uint8_t i, b;
+    s_wtx.item_n = 0u;
+    s_wtx.seg_n  = 0u;
+    s_wtx.ota    = 0u;
+    s_wtx.error  = 0u;
+    s_wtx.torque = (uint8_t)(ctrl_enabled() ? 1u : 0u);
+    for(i = 0u; i < 56u; i++)
+    {
+        b = 0u;
+        (void)dxl_table_get((uint16_t)(168u + i), &b);
+        s_wtx.map[i] = b;
+    }
+}
+
+static void dxl_tx_segment(uint16_t addr, uint16_t len)
+{
+    if(s_wtx.error != 0u) { return; }
+    if(s_wtx.seg_n >= DXL_TX_SEGS_MAX)
+    {
+        s_wtx.error = DXL_ERR_DATA_LENGTH;
+        return;
+    }
+    s_wtx.segs[s_wtx.seg_n].addr  = addr;
+    s_wtx.segs[s_wtx.seg_n].len   = len;
+    s_wtx.segs[s_wtx.seg_n].first = s_wtx.item_n;
+    s_wtx.seg_n++;
+}
+
+static void dxl_tx_byte(uint32_t addr, uint8_t val)
+{
+    uint16_t target;
+    uint8_t  flags = 0u;
+    uint8_t  e;
+
+    if(s_wtx.error != 0u) { return; }
+    if(s_wtx.item_n >= DXL_TX_ITEMS_MAX)
+    {
+        s_wtx.error = DXL_ERR_DATA_LENGTH;
+        return;
+    }
+    if(addr >= 256u)
+    {
+        s_wtx.error = DXL_ERR_DATA_RANGE;
+        return;
+    }
+
+    /* ---- Indirect Data(224~251) 写转发 ----
+     * 写到 Indirect Data N 等于写到 Indirect Address N 指向的地址。
+     * 目标为 224~251 时直接写对应 Indirect Data 的 RAM 字节。 */
+    if(addr >= 224u && addr <= 251u)
+    {
+        uint8_t idx = (uint8_t)(addr - 224u);
+        target = (uint16_t)(s_wtx.map[2u * idx] |
+                           ((uint16_t)s_wtx.map[2u * idx + 1u] << 8));
+        if(target >= 224u && target <= 251u)
+        {
+            flags = DXL_TX_FLAG_DATA_RAM;
+        }
+        else if(target < 64u || target > 251u)
+        {
+            s_wtx.error = DXL_ERR_DATA_RANGE;
+            return;
+        }
+        else
+        {
+            e = dxl_tx_validate(target, val);
+            if(e != 0u) { s_wtx.error = e; return; }
+            flags = DXL_TX_FLAG_INDIRECT;
+        }
+    }
+    else
+    {
+        target = (uint16_t)addr;
+        e = dxl_tx_validate(target, val);
+        if(e != 0u) { s_wtx.error = e; return; }
+    }
+
+    s_wtx.items[s_wtx.item_n].addr  = target;
+    s_wtx.items[s_wtx.item_n].val   = val;
+    s_wtx.items[s_wtx.item_n].flags = flags;
+    s_wtx.item_n++;
+
+    /* 本帧内对 Indirect Address 的修改要影响后续 Indirect Data 的目标解析 */
+    if(((flags & DXL_TX_FLAG_DATA_RAM) == 0u) &&
+       (target >= 168u) && (target <= 223u))
+    {
+        s_wtx.map[target - 168u] = val;
+    }
+
+    /* 模拟本事务执行到这里的 Torque 状态，用于后续 EEPROM 的 ROM Lock 校验。
+     * 保存期间的 Torque Enable=1 实际会延后，因此不能在这里置为 1。 */
+    if(((flags & DXL_TX_FLAG_DATA_RAM) == 0u) &&
+       (target == DXL_ADDR_TORQUE_ENABLE))
+    {
+        if(val == 0u) { s_wtx.torque = 0u; }
+        else if(s_cfg_saving == 0u) { s_wtx.torque = 1u; }
+    }
+
+    if(((flags & DXL_TX_FLAG_DATA_RAM) == 0u) &&
+       (target == OTA_TRIGGER_ADDR) && (val == 1u))
+    {
+        s_wtx.ota = 1u;
+    }
+}
+
+static void dxl_tx_abort(uint8_t err)
+{
+    if(s_wtx.error == 0u) { s_wtx.error = err; }
+}
+
+static void dxl_table_apply(uint16_t addr, uint8_t val, uint8_t flags)
+{
+    if((flags & DXL_TX_FLAG_DATA_RAM) != 0u)
+    {
+        s_ct_ovr[addr] = val;
+        ct_mark(addr);
+        return;
+    }
+    if(addr == OTA_TRIGGER_ADDR) { return; }
 
     s_ct_ovr[addr] = val;
     ct_mark(addr);
@@ -1804,13 +1927,9 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
             }
             s_op_mode = val;
             s_cfg_dirty = 1u;
-            /* 模式 4(Extended Position) 才是真多圈绝对定位 */
-            /* 手册: 模式 4(Extended Position) 和模式 5(Current-based Position)
-             * 都支持 ±256 圈, 都是多圈模式; 只有模式 3 是单圈(0~360)。
-             * 以前只对模式 4 置多圈标志, 模式 5 被当成单圈 —— 位置反馈
-             * 用 th14(0~360 折回), 多圈目标会一直打转。 */
+            /* 模式 4(Extended Position) 才是真多圈绝对定位。
+             * 模式 4/5 都用多圈; 单圈(3)也用连续反馈，只是显示回绕。 */
             {
-                /* 多圈(4/5)用线性坐标; 单圈(3)也用连续反馈, 只是显示回绕 */
                 uint8_t multi = (val == 4u || val == 5u) ? 1u : 0u;
                 ctrl_pos_set_multiturn(multi);
                 g_dxl_ext_pos = dxl_is_position_mode(val);
@@ -1826,7 +1945,6 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
             s_drive_mode  = val;
             s_cfg_dirty   = 1u;
             break;
-
 
         case 62u:                    /* PWM Slope: 输出斜坡, 单位 1.977 mV/ms */
             ctrl_set_pwm_slope(val);
@@ -1857,7 +1975,6 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
             break;
 
         case DXL_ADDR_BUS_WATCHDOG:  /* 98, 1 字节: 0 关闭, 1~127 = n x 20ms */
-            if(val > 127u) { return DXL_ERR_DATA_LIMIT; }
             s_wd_val     = val;
             s_wd_last_ms = DXL_WD_NOW_MS();
             s_ct_ovr[98] = val;           /* 覆盖值同步: 0 清除错误, 1~127 重新启用 */
@@ -1875,6 +1992,48 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
 
         default:
             break;
+    }
+}
+
+static uint8_t dxl_tx_end(void)
+{
+    uint8_t i;
+
+    if(s_wtx.error != 0u) { return s_wtx.error; }
+
+    for(i = 0u; i < s_wtx.item_n; i++)
+    {
+        dxl_table_apply(s_wtx.items[i].addr, s_wtx.items[i].val,
+                        s_wtx.items[i].flags);
+    }
+
+    for(i = 0u; i < s_wtx.seg_n; i++)
+    {
+        uint16_t first = s_wtx.segs[i].first;
+        uint16_t end   = (uint16_t)(first + s_wtx.segs[i].len);
+        uint16_t j;
+
+        if(end > s_wtx.item_n) { end = s_wtx.item_n; }
+        for(j = first; j < end; j++)
+        {
+            if((s_wtx.items[j].flags & DXL_TX_FLAG_INDIRECT) != 0u)
+            {
+                if(s_wtx.items[j].addr != OTA_TRIGGER_ADDR)
+                {
+                    dxl_apply_goals(s_wtx.items[j].addr, 1u);
+                }
+            }
+        }
+        dxl_apply_goals(s_wtx.segs[i].addr, s_wtx.segs[i].len);
+    }
+
+    /* OTA 触发是整帧成功的最后一个副作用：先把目标/自动使能都处理完，
+     * 再强制关扭矩并排队复位，确保本次 OTA 复位不会被 Goal 更新重新使能。 */
+    if(s_wtx.ota != 0u)
+    {
+        s_cfg_torque_pending = 0u;
+        ctrl_set_enable(0u);
+        s_ota_reboot_req = 1u;
     }
     return 0u;
 }
@@ -2323,7 +2482,7 @@ static void dxl_cfg_load(void)
     if(baud != 0u) { bus_set_baud(baud); }
 
     /* 【必须从 EEPROM 恢复, 否则掉电即丢】
-     * 这两个变量只在写寄存器时赋值(见 dxl_table_set 的 case 12/60),
+     * 这两个变量只在写寄存器时赋值(见 dxl_table_apply 的 case 12/60),
      * 之前回退配置代码时漏掉了这里的加载 —— 表现:
      *   - Startup Configuration(60) 设了上电自动使能, 重启却不生效;
      *   - Secondary ID(12) 设了第二个 ID, 重启后只有主 ID 应答。 */
