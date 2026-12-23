@@ -54,7 +54,7 @@ void     motor_set_freq(uint16_t khz);   /* PWM 频率切换: 1/5/10/20 kHz */  
 float    motor_current_a(uint16_t adc_raw);  /* 返回安培,正负代表方向 */
 
 /* ---- TTL 总线(Dynamixel 半双工) ---- */
-void     bus_init(uint32_t baud);
+void     bus_init(uint32_t baud);  /* 初始化后 DIR 默认接收；发送函数自行切 TX */
 void     bus_set_baud(uint32_t baud);
 void     bus_send(const uint8_t *buf, uint16_t len);
 void     bus_send_raw(const uint8_t *buf, uint16_t len);  /* 保持发送态, 用于遥测流 */

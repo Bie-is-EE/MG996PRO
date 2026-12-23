@@ -253,18 +253,20 @@ void bus_init(uint32_t baud)
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB |
                            RCC_APB2Periph_USART1, ENABLE);
 
+    /* PB11 = UART_DIR: 先把输出锁存器置低，再使能为输出，保证上电后
+     * 默认处于接收态。从站空闲时绝不能主动驱动 5V 总线；只有发送
+     * 函数(bus_send、bus_dma_start 等)在真正发送前才临时切 TX。 */
+    bus_dir_rx();
+    gpio.GPIO_Pin   = BUS_DIR;
+    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(BUS_PORT, &gpio);
+
     /* PA9 = USART1_TX, 半双工模式下同一根线兼作接收 */
     gpio.GPIO_Pin   = GPIO_Pin_9;
     gpio.GPIO_Mode  = GPIO_Mode_AF_PP;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_Init(GPIOA, &gpio);
-
-    /* PB11 = UART_DIR */
-    gpio.GPIO_Pin   = BUS_DIR;
-    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;
-    GPIO_Init(BUS_PORT, &gpio);
-
-    bus_dir_tx();                       /* 默认发送态(总线空闲高) */
 
     bus_hw_init(baud);
     USART_HalfDuplexCmd(USART1, ENABLE);
@@ -623,9 +625,9 @@ static uint16_t bt_crc16(const uint8_t *p, uint16_t n)
 
 /* ---------- USART1 接收: DMA + IDLE ---------- */
 
-/* 把总线切到"从站模式": 默认接收态 + 启动环形 RX DMA。
- * 主站模式(bus_init 的默认) 是"默认发送态", 靠 bus_recv 临时切接收;
- * 从站必须反过来 —— 平时一直听, 要回包时才短暂切发送(bus_send 会自己切回)。
+/* 把总线切到"从站模式": 确认接收态 + 启动环形 RX DMA。
+ * bus_init() 上电默认就是接收态；从站平时一直听, 要回包时才由发送
+ * 函数短暂切到 TX，发送完成后切回接收。
  */
 void bus_set_slave_mode(void)
 {

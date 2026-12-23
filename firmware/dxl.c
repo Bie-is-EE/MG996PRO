@@ -262,8 +262,7 @@ void dxl_init(void)
     s_active = 1u;
     dxl_indirect_defaults();          /* RAM 初值: 官方 Indirect Address 1..28 = 224..251 */
 
-    /* 从站模式: 平时一直处于接收态, 并启动环形 RX DMA。
-     * bus_init() 默认是主站的"发送态", 不改的话永远收不到数据。 */
+    /* 从站模式: bus_init() 上电默认已是接收态，这里启动环形 RX DMA。 */
     bus_set_slave_mode();
 
     /* 关键: ctrl_init() 把内部模式初始化成 CTRL_MODE_DUTY(开环),

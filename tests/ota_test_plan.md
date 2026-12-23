@@ -65,7 +65,7 @@ python3 scripts/ota.py \
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
 - Bootloader HELLO protocol=2、版本 `0x0104`、app_valid=1（App 有效、由触发进入）
-- 镜像为普通 Release .bin（当前 38,024 B，无尾部元数据）
+- 镜像为普通 Release .bin（当前 38,028 B，无尾部元数据）
 - 发送 149 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
@@ -115,6 +115,8 @@ python3 scripts/ota.py \
 
 - 跳转 App 前必须关闭 USART1 RX DMA 请求、DMA1_Channel5、USART1 和 TIM2，
   清除 DMA/USART/NVIC 挂起，并把 PB11 置回接收态。
+- App 的 `bus_init` 在配置 USART1/DMA 前先把 PB11 输出锁存置低再使能为输出，
+  上电后默认接收态；只有发送函数在真正发送期间临时切 TX。
 - App 的 `main` 最早阶段再次防御性复位 USART1/DMA1_Channel5/TIM2，避免任何
   异常交接状态让循环 RX DMA 继续写 App 的 `.data/.bss`。
 - 正常复位进入 App 后全量控制回归必须全部通过，DXL 4 Mbps 收帧正常。
