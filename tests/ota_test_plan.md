@@ -65,7 +65,7 @@ python3 scripts/ota.py \
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
 - Bootloader HELLO protocol=2、版本 `0x0104`、app_valid=1（App 有效、由触发进入）
-- 镜像为普通 Release .bin（当前 37,976 B，无尾部元数据）
+- 镜像为普通 Release .bin（当前 38,024 B，无尾部元数据）
 - 发送 149 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）

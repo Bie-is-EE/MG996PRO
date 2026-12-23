@@ -147,6 +147,21 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 - SYNC/BULK 覆盖 167 但含非法字节时同样不触发 OTA
 - 167 字节在前、后续字节非法时同样不触发 OTA（WRITE/SYNC/BULK）
 
+### Y2 自定义参数内部控制层实际值（需 WCH-Link）
+
+在仅跑 `tests/ct_test.py` 之外，另用脚本验证 149~152 确实以无符号值进入控制层：
+
+```bash
+MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
+```
+
+- 分别向 149(PDB)/150(PHOLD)/151(PDIG)/152(PDIH) 写入 0/127/128/200/255；
+- 通过 OpenOCD 读取 RAM 中的 `s_pdb`/`s_hold_ma`/`s_db_igate`/`s_db_ighyst`，
+  要求与写入值一致（不只看 DXL 覆盖层读回）；
+- 脚本先校验运行镜像的 App 描述页 size/CRC 与 Release ELF/bin 一致；
+- 测试关闭 Torque 并保持关闭，结束后恢复 149~152 原值。
+- 本机实测：20 PASS / 0 FAIL（0/127/128/200/255 × 4 个寄存器）。
+
 ## 5. 本轮跳过的保护动作测试
 
 以下按用户要求 **SKIP**，不触发保护动作：

@@ -1427,6 +1427,13 @@ static void dxl_apply_goal_velocity(void)
     ctrl_vel_set_ref((float)v * 0.229f);
 }
 
+/* 1 字节控制表值按无符号读取。ct_read_le() 对不足 4 字节会做符号扩展，
+ * 149~152 的自定义 RAM 参数范围为 0~255，不能把 >=128 变成负数。 */
+static uint8_t dxl_ct_u8(uint16_t addr)
+{
+    return (uint8_t)(ct_read_le(addr, 1u) & 0xFF);
+}
+
 /* 一次 WRITE 处理完之后, 把"动作类"多字节寄存器应用到控制环。 */
 static void dxl_apply_goals(uint16_t addr, uint16_t n)
 {
@@ -1435,14 +1442,14 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
     /* 148~155 是 RAM 自定义参数；所有字节写完后按新值统一下发。 */
     if(addr <= 155u && end > 148u)
     {
-        if(addr <= 148u && end > 148u) { ctrl_pos_set_db_enabled(ct_read_le(148u, 1u)); }
-        if(addr <= 149u && end > 149u) { ctrl_pos_set_db(ct_read_le(149u, 1u)); }
-        if(addr <= 150u && end > 150u) { ctrl_pos_set_hold((int16_t)ct_read_le(150u, 1u)); }
-        if(addr <= 151u && end > 151u) { ctrl_pos_set_igate((int16_t)ct_read_le(151u, 1u)); }
-        if(addr <= 152u && end > 152u) { ctrl_pos_set_ighyst((int16_t)ct_read_le(152u, 1u)); }
-        if(addr <= 153u && end > 153u) { ctrl_pos_set_ilim((float)ct_read_le(153u, 1u) * 0.01f); }
-        if(addr <= 154u && end > 154u) { ctrl_vel_set_ilim((float)ct_read_le(154u, 1u) * 0.01f); }
-        if(addr <= 155u && end > 155u) { ctrl_cur_set_ilim((float)ct_read_le(155u, 1u) * 0.01f); }
+        if(addr <= 148u && end > 148u) { ctrl_pos_set_db_enabled(dxl_ct_u8(148u)); }
+        if(addr <= 149u && end > 149u) { ctrl_pos_set_db(dxl_ct_u8(149u)); }
+        if(addr <= 150u && end > 150u) { ctrl_pos_set_hold((int16_t)dxl_ct_u8(150u)); }
+        if(addr <= 151u && end > 151u) { ctrl_pos_set_igate((int16_t)dxl_ct_u8(151u)); }
+        if(addr <= 152u && end > 152u) { ctrl_pos_set_ighyst((int16_t)dxl_ct_u8(152u)); }
+        if(addr <= 153u && end > 153u) { ctrl_pos_set_ilim((float)dxl_ct_u8(153u) * 0.01f); }
+        if(addr <= 154u && end > 154u) { ctrl_vel_set_ilim((float)dxl_ct_u8(154u) * 0.01f); }
+        if(addr <= 155u && end > 155u) { ctrl_cur_set_ilim((float)dxl_ct_u8(155u) * 0.01f); }
     }
 
     /* Goal PWM (100, 2 字节, i16): RAM 里的"当前 PWM 上限"。
