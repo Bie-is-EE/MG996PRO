@@ -129,8 +129,9 @@ static inline uint16_t dxl_now_us(void)
  * 用片内 Flash 最后一个 4KB 扇区(0x0000F000)模拟 EEPROM。
  * CH32V20x 擦除粒度 4KB/扇区; 整页分成 20 个 204B 槽位追加保存,
  * 槽位写满后才擦除整页。
- * 这些都属于 EEPROM 区, 写入要求 Torque Enable=0(ROM Lock),
- * 所以落盘时电机一定没通电, 擦写期间(约几十 ms)控制环暂停是安全的。 */
+ * 这些都属于 EEPROM 区, 写入要求 Torque Enable=0(ROM Lock)。
+ * 但主机可能在去抖/落盘期间重新上力矩，因此真正保存前还要确认 Torque=0；
+ * 保存期间收到 Torque Enable=1 会延后到落盘结束，擦写前再次强制确认关闭输出。 */
 /* 【重要】CH32V20x 的 Flash 有两套映射:
  *   0x00000000 起 = 代码执行用的别名
  *   0x08000000 起 = 擦写操作必须使用的地址(SDK 的 FLASH 示例全用这个)
@@ -188,6 +189,10 @@ static volatile uint8_t s_cfg_retry = 0u;
 #define DXL_CFG_SETTLE_MS   200u
 static volatile uint16_t s_cfg_dirty_ms = 0u;
 static volatile uint8_t s_drive_mode = 0u;   /* Drive Mode(10) 原值, 供 bit3 判断 */
+/* 正在擦写 Flash 时，运行期 Torque Enable=1 不能直接执行；先记下意图，
+ * 等本次落盘结束后再真正使能。bit0=需要使能，bit1=位置模式需要重基准。 */
+static volatile uint8_t s_cfg_saving = 0u;
+static volatile uint8_t s_cfg_torque_pending = 0u;
 
 /* ---- REG_WRITE(0x04) / ACTION(0x05) ----
  * REG_WRITE 先把指令"登记"起来, ACTION 再触发执行。
@@ -1228,6 +1233,8 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
             s_drive_mode  = 0u;
             g_drive_dir   = 0u;
             g_dxl_ext_pos = 0u;
+            ctrl_set_enable(0u);
+            s_cfg_torque_pending = 0u;
             ctrl_set_mode(CTRL_MODE_POSITION);
             ctrl_pos_set_multiturn(0u);
             ctrl_pos_set_ref(ctrl_pos_fb());
@@ -1248,6 +1255,7 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
          * 保证状态包完整发出。 */
         case DXL_INST_REBOOT:
             ctrl_clear_fault();
+            s_cfg_torque_pending = 0u;
             if(id != DXL_BROADCAST_ID) { dxl_send(id, 0u, 0, 0u); }
             s_reboot_req = 1u;
             break;
@@ -1609,7 +1617,8 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
            * 主机可以先写目标再靠这一位自动上电, 省一次写入。 */
           if((s_drive_mode & 0x08u) != 0u && !ctrl_enabled())
           {
-              ctrl_set_enable(1u);
+              if(s_cfg_saving != 0u) { s_cfg_torque_pending |= 1u; }
+              else                    { ctrl_set_enable(1u); }
           }
       }
 }
@@ -1636,6 +1645,7 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
     if(addr == OTA_TRIGGER_ADDR)
     {
         if(val != 1u) { return DXL_ERR_DATA_LIMIT; }
+        s_cfg_torque_pending = 0u;
         ctrl_set_enable(0u);
         s_ota_reboot_req = 1u;
         return 0u;
@@ -1766,6 +1776,13 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
         case DXL_ADDR_TORQUE_ENABLE:
             /* 手册: 在 Position Control Mode 下使能扭矩时, Present Position
              * 会重置为一圈内的绝对值 -> 内部把连续位置重基准到 th14。 */
+            if(s_cfg_saving != 0u)
+            {
+                if(val != 0u) { s_cfg_torque_pending |= 3u; }
+                else          { s_cfg_torque_pending = 0u; ctrl_set_enable(0u); }
+                break;
+            }
+            s_cfg_torque_pending = 0u;
             if(val != 0u && s_op_mode == 3u) { dxl_rebase_keep_ref(); }
             ctrl_set_enable(val);
             /* 注意: 这里绝对不能去改 Goal Position(位置目标)。
@@ -1777,7 +1794,14 @@ static uint8_t dxl_table_set(uint16_t addr, uint8_t val)
         case DXL_ADDR_OP_MODE:
         {
             uint8_t cm = dxl_opmode_to_ctrl(val);
-            if(cm != 0xFFu) { ctrl_set_mode(cm); }
+            if(cm != 0xFFu)
+            {
+                if((s_cfg_saving != 0u) && (cm != ctrl_mode()))
+                {
+                    s_cfg_torque_pending = 0u;
+                }
+                ctrl_set_mode(cm);
+            }
             s_op_mode = val;
             s_cfg_dirty = 1u;
             /* 模式 4(Extended Position) 才是真多圈绝对定位 */
@@ -2054,10 +2078,18 @@ static void dxl_cfg_fail(void)
     }
 }
 
+/* 擦写 Flash 前的最后一道保险。正常情况下保存只会在 Torque=0 时启动，
+ * 且保存期间的使能请求会被延后；这里再防住任何遗漏的使能路径。 */
+static void dxl_cfg_force_torque_off(void)
+{
+    if(ctrl_enabled() != 0u) { ctrl_set_enable(0u); }
+}
+
 static uint8_t dxl_cfg_erase_page(void)
 {
     uint32_t i;
 
+    dxl_cfg_force_torque_off();
     FLASH_Unlock();
     FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
     if(FLASH_ErasePage(DXL_CFG_ADDR) != FLASH_COMPLETE)
@@ -2097,6 +2129,7 @@ static uint8_t dxl_cfg_write_record(uint16_t slot, const dxl_cfg_t *rec)
         /* 擦除态不需要再编程；直接跳过，避免对空白字做无效写入。 */
         if(w[i] != DXL_CFG_ERASED_WORD)
         {
+            dxl_cfg_force_torque_off();
             FLASH_Unlock();
             FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
             if(FLASH_ProgramWord(base + i * 4u, w[i]) != FLASH_COMPLETE)
@@ -2112,6 +2145,7 @@ static uint8_t dxl_cfg_write_record(uint16_t slot, const dxl_cfg_t *rec)
         dxl_poll();
         dxl_tx_poll();
     }
+    dxl_cfg_force_torque_off();
     FLASH_Unlock();
     FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
     if(FLASH_ProgramWord(base, w[0]) != FLASH_COMPLETE)
@@ -2306,6 +2340,22 @@ static void dxl_set_factory_reset_blink_flag(void)
     BKP_WriteBackupRegister(BKP_DR2, DXL_FRESET_BLINK_MAGIC2);
 }
 
+/* 保存期间收到的 Torque Enable=1 在这里兑现。若同时收到了 REBOOT/OTA/
+ * FACTORY_RESET，重启优先，不再短暂上力矩。 */
+static void dxl_cfg_apply_pending_torque(void)
+{
+    uint8_t p = s_cfg_torque_pending;
+    s_cfg_torque_pending = 0u;
+    if((p & 1u) == 0u) { return; }
+    if((s_reboot_req != 0u) || (s_ota_reboot_req != 0u) ||
+       (s_factory_reset_req != 0u))
+    {
+        return;
+    }
+    if(((p & 2u) != 0u) && (s_op_mode == 3u)) { dxl_rebase_keep_ref(); }
+    ctrl_set_enable(1u);
+}
+
 /* 主循环调用: 有脏数据就落盘 */
 void dxl_cfg_poll(void)
 {
@@ -2340,11 +2390,24 @@ void dxl_cfg_poll(void)
          * 正常写入路径不在这里, 所以不会拖慢任何应答。 */
         if((uint16_t)(DXL_WD_NOW_MS() - s_cfg_dirty_ms) < DXL_CFG_SETTLE_MS) { return; }
 
-        if(dxl_cfg_save() == 0u)
+        /* 保存必须由 Torque=0 触发；如果主机在去抖期间重新使能，
+         * 就保留 dirty，等扭矩关闭后再保存。 */
+        if(ctrl_enabled() != 0u) { return; }
+
+        s_cfg_torque_pending = 0u;
+        s_cfg_saving = 1u;
         {
-            /* 3 次重试都失败: 不要把未落盘的状态当成成功重启 */
-            if(s_cfg_dirty == 0u) { s_factory_reset_req = 0u; }
-            return;
+            uint8_t save_ok = dxl_cfg_save();
+            s_cfg_saving = 0u;
+            /* 保存期间被延后的 Torque Enable 在这里执行；保存期间 flash
+             * 不再继续擦写，CPU 可以安全地上力矩。 */
+            dxl_cfg_apply_pending_torque();
+            if(save_ok == 0u)
+            {
+                /* 3 次重试都失败: 不要把未落盘的状态当成成功重启 */
+                if(s_cfg_dirty == 0u) { s_factory_reset_req = 0u; }
+                return;
+            }
         }
         /* 保存过程中内嵌的 DXL 处理可能又修改了 EEPROM；
          * 新 dirty 需要等下一轮去抖后另写一条记录。 */
@@ -2493,6 +2556,7 @@ void dxl_wd_poll(void)
              * 只在 case 里特判是读不到的。 */
             s_ct_ovr[98]   = 0xFFu;
             ct_mark(98u);
+            s_cfg_torque_pending = 0u;
             ctrl_set_enable(0u);          /* 掉扭矩 */
         }
     }

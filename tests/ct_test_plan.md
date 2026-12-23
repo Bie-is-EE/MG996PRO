@@ -27,7 +27,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 2. 读帧校验：0x55 头、`LEN == 4 + n`、CRC，全部通过才解析。
 3. 有符号寄存器（位置/速度/Goal Position/Goal Velocity 等）按 int32/int16 解析。
 4. 每个运动测试先明确 Torque Enable；写 EEPROM 时 Torque 必须为 0。
-5. EEPROM 写入后 200 ms 启动 Flash 保存；读/写重试窗口需覆盖约 100 ms 的 CPU 停顿。
+5. EEPROM 写入后 200 ms 去抖，且仅在 Torque=0 时启动 Flash 保存；Torque 打开时保留 dirty 等待关闭。保存期间 Torque Enable=1 延后到保存结束；读/写重试窗口需覆盖约 100 ms 的 CPU 停顿。
 6. 运动测试只使用小电流/小角度，避免触发保护；保护动作类单独跳过。
 7. 任一项 FAIL 不中断测试，继续跑完并在末尾汇总。
 8. 测试结束后恢复默认：位置模式、Torque=0、Profile=0、ID=1、4 Mbps。
@@ -128,12 +128,14 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 
 ### W 配置追加日志测试
 
-  - 旧配置诊断寄存器已回收，不再依赖内部槽位/序号观察日志
-  - 写入 MovingThreshold 并等待保存，确认读回一致
-  - 配置保存期间持续发送 PING，确认最大响应 < 40 ms
-  - 连续修改 MovingThreshold 多次（覆盖追加日志的多槽/换页路径）
-  - REBOOT 后确认最新配置保留，并恢复原值
-- 正常追加保存期间持续 PING，最大响应 <40ms，确认 Flash 编程不再阻塞 DXL 应答
+- 旧配置诊断寄存器已回收，不再依赖内部槽位/序号观察日志
+- 写入 MovingThreshold 并等待保存，确认读回一致
+- 配置保存期间持续发送 PING，确认最大响应 < 40 ms
+- 连续修改 MovingThreshold 多次（覆盖追加日志的多槽/换页路径）
+- REBOOT 后确认最新配置保留，并恢复原值
+- EEPROM 修改后立即 Torque Enable=1：保存应推迟到 Torque=0；关闭扭矩后保存成功
+- 配置保存进行期间 Torque Enable=1：写请求成功但暂时保持关闭，保存结束后才使能
+- 保存期间切模式/REBOOT/Factory Reset/OTA/Bus Watchdog 应取消延后使能
 
 ## 5. 本轮跳过的保护动作测试
 
