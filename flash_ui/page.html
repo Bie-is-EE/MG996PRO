@@ -409,7 +409,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   "use strict";
 
   const $ = id => document.getElementById(id);
-  const FLASH_UI_API_VERSION = 5;
+  const FLASH_UI_API_VERSION = 6;
 // 必须与 flash_server.py 的 API_VERSION 同步
   const BAUD_LIST = [
     [4000000, "4 Mbps"], [1000000, "1 Mbps"], [2000000, "2 Mbps"],
@@ -526,7 +526,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       const tr = document.createElement("tr");
       const tdA = document.createElement("td");
       tdA.className = "value-cell";
-      tdA.textContent = "0x" + def.addr.toString(16).toUpperCase().padStart(2, "0");
+      tdA.textContent = String(def.addr);
       const tdN = document.createElement("td");
       tdN.textContent = def.name;
       const tdS = document.createElement("td");
@@ -549,7 +549,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       for (const def of CUSTOM_WRITABLE) {
         const opt = document.createElement("option");
         opt.value = String(def.addr);
-        opt.textContent = def.name + " (0x" + def.addr.toString(16).toUpperCase() + ")";
+        opt.textContent = def.name + " (" + def.addr + ")";
         sel.appendChild(opt);
       }
       sel.value = String(CUSTOM_WRITABLE[0].addr);
@@ -1070,6 +1070,14 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       S.otaTimer = setTimeout(pollOta, 200);
     } catch(e) {
       S.otaRunning = false;
+      S.otaTimer = null;
+      renderOta({
+        running: false,
+        phase: "error",
+        percent: 0,
+        error: e.message,
+        log: ["升级未开始：" + e.message]
+      });
       updateBusy();
       notify(e.message, "error");
     }
