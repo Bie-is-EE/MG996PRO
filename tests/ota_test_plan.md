@@ -1,7 +1,7 @@
 # Bootloader / TTL OTA 测试计划
 
 适用范围：Release App + 8 KB Bootloader，`scripts/ota.py`，串口 `MG996PRO_PORT`。
-Bootloader 固定 1 Mbps、协议版本 2；旧 4 Mbps Bootloader 不再兼容。Debug 不参与 OTA。
+Bootloader 固定 1 Mbps、协议版本 2、版本 `0x0103`；旧 4 Mbps Bootloader 不再兼容。Debug 不参与 OTA。
 
 ## 前提
 
@@ -29,9 +29,9 @@ A 组把它与源码中的 `MG_FW_VERSION` 精确比较，并检查广播 PING �
 
 1. App 正常运行，执行 DXL 写地址 167=1；或先烧 Bootloader、App 无效时直接上电。
 2. 以固定 1 Mbps 发送 HELLO。
-3. 检查返回：protocol=2、bootloader_version=`0x0102`、hw_id=996、
+3. 检查返回：protocol=2、bootloader_version=`0x0103`、hw_id=996、
    max_app_size=52992、app_valid=1。
-4. 工具连接日志应显示 `proto=2`、`ver=0x0102`、1 Mbps。
+4. 工具连接日志应显示 `proto=2`、`ver=0x0103`、1 Mbps。
 
 ## 合并 HEX 首次烧录
 
@@ -63,9 +63,9 @@ python3 scripts/ota.py \
 
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
-- Bootloader HELLO protocol=2、版本 `0x0102`、app_valid=1（App 有效、由触发进入）
+- Bootloader HELLO protocol=2、版本 `0x0103`、app_valid=1（App 有效、由触发进入）
 - 镜像为普通 Release .bin（当前 36,844 B，无尾部元数据）
-- 发送 142 页完成
+- 发送 144 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
 - OTA 日志不显示镜像版本，也不传输 App 版本
@@ -83,10 +83,32 @@ python3 scripts/ota.py \
 
 - 让 App 触发进入 Bootloader
 - BEGIN 使用错误的 app_crc32（正确值 xor 1）
-- 发送完整 142 页，END 必须返回 `CRC_ERR (8)`
+- 发送完整 144 页，END 必须返回 `CRC_ERR (8)`
 - 描述页不得变为有效；随后用正确镜像重新 OTA 成功
 
 本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。
+
+## 镜像入口/向量表拒绝
+
+- 直接把 `firmware/build/bootloader/bootloader.bin` 或 `firmware/build/firmware_debug.bin`
+  传给 `scripts/ota.py`：应在发送 DXL 触发前报“镜像检查失败”，App 继续运行，不擦除。
+- 绕过主机校验，用低层 BEGIN/DATA/END 发送 `bootloader.bin`（App CRC 自洽）：
+  END 必须返回 `BAD_IMAGE (9)`，描述页不得变为有效，设备保持 Bootloader。
+- 随后用 `--no-trigger` 重刷 Release 成功，App 正常启动。
+- 入口检查条件：`0x2100` 为跳入镜像的 RISC-V JAL，`0x2104` 向量表首项为 `0x00002100`。
+
+本机实测：主机在触发前拒绝 Bootloader/Debug 镜像；低层 END 返回状态 9，随后重刷成功。
+
+## 每次复位的救援窗口
+
+- 正常复位/上电，没有上位机发送 HELLO：等待 500 ms 后 App 正常启动，DXL 可用。
+- 先执行 `scripts/ota.py --no-trigger`，再在上位机等待的 8 秒内复位/上电设备：
+  工具应收到 Bootloader HELLO 并进入 OTA；日志显示 `ver=0x0103`。
+- 救援窗口内只有完整且 CRC 正确的 HELLO 才接管；窗口不会因普通总线噪声延长。
+- App 描述页/入口无效时 Bootloader 不跳转，持续等待，不需要抢窗口。
+- 由 DXL 167 触发进入 Bootloader 时跳过救援窗口。
+
+本机实测：启动 no-trigger 命令后 OpenOCD 复位，工具在窗口内接管并完成 OTA。
 
 ## 中断/掉电恢复
 

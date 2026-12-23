@@ -81,13 +81,17 @@ Linux 串口权限见仓库根目录 `README.md` 的 udev 规则部分。
 ### 2.4 固件升级
 
 选择 Release `.bin`；工具不提供版本输入框，也不读取或写入镜像版本。
-App 版本由固件编译常量决定，烧入工具不能修改。流程：
+App 版本由固件编译常量决定，烧入工具不能修改。烧入前会检查 `0x2100` 入口指令和
+向量表布局，Bootloader、Debug、普通数据等明显错误的文件会在触发前被拒绝。流程：
 
 1. App 运行中默认先用 DXL 写地址 167=1 触发 Bootloader；
 2. Bootloader 固定 1 Mbps；后台显示擦除、发送、校验、重启进度和日志；
 3. 升级成功后重新读取设备信息，界面立即显示新的 Firmware Version。
 
 如果 App 已损坏或上一次升级中断，勾选“直接连接 Bootloader”跳过 DXL 触发。
+工具会等待 8 秒寻找 Bootloader；如果 App 仍在运行但需要救援，先开始升级，再在
+等待期间复位/上电设备，Bootloader 会在每次正常复位后的 500 ms 救援窗口内响应。
+入口无效的 App 会直接停在 Bootloader，不再需要抢这个窗口。
 
 **多机总线注意：** Bootloader 无 ID 寻址，只允许目标舵机进入 Bootloader；
 其它设备可以留在总线上继续运行 App，但应关闭它们的 Bus Watchdog、暂停其它 DXL
@@ -120,7 +124,8 @@ App 版本由固件编译常量决定，烧入工具不能修改。流程：
 
 - 只支持 Protocol 2.0 设备；扫描不写控制表。
 - 页面默认使用 4 Mbps；扫描所有波特率/完整 ID 范围时耗时较长，可取消。
-- 没有 A/B 自动回退；OTA 失败后用“直接连接 Bootloader”重发。
+- 没有 A/B 自动回退；OTA 失败后用“直接连接 Bootloader”重发。入口/向量表无效的
+  App 会停在 Bootloader，可直接重连修复。
 - 版本号由 `firmware/fw_version.h` 的 `MG_FW_VERSION` 定义，范围 1–255，
   直接作为 DXL Firmware Version(6)；OTA 协议不携带版本，烧入工具不能修改。
 - Bootloader 固定 1 Mbps；旧 4 Mbps Bootloader 不兼容，需要先用 WCH-Link

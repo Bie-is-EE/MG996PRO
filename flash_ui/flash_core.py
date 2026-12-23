@@ -398,6 +398,7 @@ def run_ota(path, image, dxl_id, app_baud, no_trigger, log, progress):
     if len(image) > ota_lib.OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" %
                          (len(image), ota_lib.OTA_APP_MAX_SIZE))
+    ota_lib.validate_app_image(image)
     pages = (len(image) + ota_lib.OTA_PAGE_SIZE - 1) // ota_lib.OTA_PAGE_SIZE
 
     if not no_trigger:
@@ -413,11 +414,12 @@ def run_ota(path, image, dxl_id, app_baud, no_trigger, log, progress):
             log("DXL 触发失败：%s" % e)
         time.sleep(0.25)
     else:
-        log("跳过 DXL 触发，直接连接 Bootloader")
+        log("跳过 DXL 触发，直接连接 Bootloader；如果 App 仍在运行，请立即复位设备")
 
     if progress:
         progress("wait", 0, pages)
-    p, raw, hello, boot_baud = ota_lib.open_bootloader(path, log=log)
+    p, raw, hello, boot_baud = ota_lib.open_bootloader(
+        path, log=log, timeout=8.0 if no_trigger else 2.0)
     try:
         log("Bootloader 已连接 @ %d bps" % boot_baud)
         ota_lib.parse_hello(hello, log=log)

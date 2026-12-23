@@ -2,8 +2,9 @@
  * MG996Pro Bootloader
  *
  * 8KB 常驻 Bootloader，位于物理 Flash 0x08000000（代码别名 0x00000000）。
- * 启动后校验 0x08002000 的 App 描述页和 0x08002100 的 App CRC32：
- *   - 描述页有效且没有 OTA 请求：跳转到 App
+ * 启动后校验 0x08002000 的 App 描述页、App CRC32 和 0x2100 入口跳转布局：
+ *   - 描述页有效且没有 OTA 请求：先开一个 1Mbps 救援窗口，再跳转到 App
+ *   - 救援窗口内收到合法 HELLO：停留在 Bootloader 等待升级
  *   - 描述页无效或 App 收到 DXL 升级命令设置了 BKP 标志：进入 OTA
  *
  * OTA 使用 USART1 半双工 TTL 总线，固定 1Mbps，轻量裸帧：
@@ -24,6 +25,7 @@
 #define BOOT_TX_DELAY_US          20u
 #define BOOT_DIR_DELAY_US         1u
 #define BOOT_RX_RING              512u
+#define BOOT_RESCUE_WINDOW_US     500000u
 
 #define BOOT_OTA_FIRST_PAGE       OTA_HEADER_ADDR_FLASH
 #define BOOT_OTA_END_ADDR         0x0800F000u   /* 配置页从 0x0800F000 开始，绝不擦 */
@@ -91,6 +93,23 @@ static void boot_delay_us(uint32_t us)
 static void boot_delay_ms(uint32_t ms)
 {
     while(ms-- != 0u) { boot_delay_us(1000u); }
+}
+
+/* 把 TIM2 的 16 位微秒计数扩展成 32 位；调用间隔必须小于 65.5ms。 */
+static uint16_t s_time_last;
+static uint32_t s_time_acc;
+static void boot_time_reset(void)
+{
+    s_time_last = TIM2->CNT;
+    s_time_acc = 0u;
+}
+
+static uint32_t boot_time_us(void)
+{
+    uint16_t now = TIM2->CNT;
+    s_time_acc += (uint16_t)(now - s_time_last);
+    s_time_last = now;
+    return s_time_acc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -200,6 +219,22 @@ static int boot_rx_byte(uint16_t timeout_us)
             return (int)c;
         }
         if((uint16_t)(TIM2->CNT - t0) > timeout_us) { return -1; }
+    }
+}
+
+static int boot_rx_byte_until(uint32_t deadline_us)
+{
+    for(;;)
+    {
+        if(boot_time_us() >= deadline_us) { return -1; }
+        uint16_t wr = (uint16_t)(BOOT_RX_RING -
+                      DMA_GetCurrDataCounter(DMA1_Channel5));
+        if(s_dma_rd != wr)
+        {
+            uint8_t c = s_dma_ring[s_dma_rd];
+            s_dma_rd = (uint16_t)((s_dma_rd + 1u) % BOOT_RX_RING);
+            return (int)c;
+        }
     }
 }
 
@@ -323,6 +358,35 @@ static uint8_t boot_header_crc_ok(const ota_header_t *h)
     return (boot_crc32((const uint8_t *)&t, sizeof(t)) == h->header_crc32) ? 1u : 0u;
 }
 
+/* App 链接在 0x2100，_start 必须是一条跳入当前镜像的 RISC-V JAL。
+ * 这不是格式完整性的证明，只用于挡住 Bootloader/Debug/普通数据等明显错镜像。 */
+static uint8_t boot_app_entry_ok(uint32_t app_size)
+{
+    uint32_t insn = *(volatile uint32_t *)OTA_APP_ADDR;
+    uint32_t imm;
+    int32_t off;
+
+    if(app_size < 8u) { return 0u; }
+    if((insn & 0x7Fu) != 0x6Fu || ((insn >> 7) & 0x1Fu) != 0u)
+    {
+        return 0u;
+    }
+    if(*(volatile uint32_t *)(OTA_APP_ADDR + 4u) != OTA_APP_ADDR)
+    {
+        return 0u;
+    }
+    imm = ((insn >> 31) & 0x1u) << 20;
+    imm |= ((insn >> 12) & 0xFFu) << 12;
+    imm |= ((insn >> 20) & 0x1u) << 11;
+    imm |= ((insn >> 21) & 0x3FFu) << 1;
+    if((imm & (1u << 20)) != 0u) { imm |= 0xFFE00000u; }
+    off = (int32_t)imm;
+    if(off < 4) { return 0u; }
+    if((uint32_t)off >= app_size) { return 0u; }
+    if(((OTA_APP_ADDR + (uint32_t)off) & 1u) != 0u) { return 0u; }
+    return 1u;
+}
+
 static uint8_t boot_app_valid(ota_header_t *out)
 {
     ota_header_t h;
@@ -341,6 +405,7 @@ static uint8_t boot_app_valid(ota_header_t *out)
     {
         return 0u;
     }
+    if(boot_app_entry_ok(h.app_size) == 0u) { return 0u; }
     if(out != 0) { *out = h; }
     return 1u;
 }
@@ -434,6 +499,60 @@ static void boot_ota_hello_send(uint8_t seq)
     p[11] = (uint8_t)((OTA_APP_MAX_SIZE >> 24) & 0xFFu);
     p[12] = s_app_valid;
     boot_send_frame(OTA_CMD_HELLO, seq, p, (uint16_t)sizeof(p));
+}
+
+/* 每次 App 正常复位前留出 500ms 救援窗口。
+ * 只有完整、CRC 正确的 HELLO 才把 Bootloader 留在升级模式；普通总线噪声
+ * 不会延长窗口。窗口结束后没有 HELLO 才跳转 App。 */
+static uint8_t boot_rescue_window(void)
+{
+    uint32_t deadline;
+    uint8_t have_a5 = 0u;
+    uint8_t hdr[4];
+    uint8_t crc_bytes[4];
+    uint8_t i;
+
+    boot_time_reset();
+    deadline = boot_time_us() + BOOT_RESCUE_WINDOW_US;
+    for(;;)
+    {
+        int c = boot_rx_byte_until(deadline);
+        if(c < 0) { return 0u; }
+        if(have_a5 == 0u)
+        {
+            have_a5 = (c == (int)OTA_SYNC0) ? 1u : 0u;
+            continue;
+        }
+        if(c != (int)OTA_SYNC1)
+        {
+            have_a5 = (c == (int)OTA_SYNC0) ? 1u : 0u;
+            continue;
+        }
+
+        have_a5 = 0u;
+        for(i = 0u; i < 4u; i++)
+        {
+            int x = boot_rx_byte_until(deadline);
+            if(x < 0) { return 0u; }
+            hdr[i] = (uint8_t)x;
+        }
+        if(hdr[0] != OTA_CMD_HELLO || hdr[2] != 0u || hdr[3] != 0u)
+        {
+            continue;
+        }
+        for(i = 0u; i < 4u; i++)
+        {
+            int x = boot_rx_byte_until(deadline);
+            if(x < 0) { return 0u; }
+            crc_bytes[i] = (uint8_t)x;
+        }
+        if(boot_crc32(hdr, 4u) != boot_get_u32(crc_bytes))
+        {
+            continue;
+        }
+        boot_ota_hello_send(hdr[1]);
+        return 1u;
+    }
 }
 
 static uint8_t boot_cmd_begin(uint8_t seq)
@@ -535,6 +654,12 @@ static uint8_t boot_cmd_end(uint8_t seq)
         boot_reply(OTA_CMD_END, seq, OTA_STATUS_CRC_ERR);
         return 0u;
     }
+    if(boot_app_entry_ok(s_begin.app_size) == 0u)
+    {
+        s_active = 0u;
+        boot_reply(OTA_CMD_END, seq, OTA_STATUS_BAD_IMAGE);
+        return 0u;
+    }
     boot_make_header(&s_hdr, &s_begin);
     if(boot_flash_write_header(&s_hdr) == 0u ||
        boot_header_crc_ok(&s_hdr) == 0u ||
@@ -617,7 +742,10 @@ int main(void)
 
     if(forced == 0u && valid != 0u)
     {
-        boot_jump_app();
+        if(boot_rescue_window() == 0u)
+        {
+            boot_jump_app();
+        }
     }
 
     boot_ota_loop();

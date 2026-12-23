@@ -28,7 +28,7 @@
 #define OTA_HEADER_MAGIC       0x544F474Du   /* "MGOT" */
 #define OTA_HEADER_VERSION     2u
 #define OTA_HW_ID              996u         /* 与 DXL Model Information 一致 */
-#define OTA_BOOT_VERSION       0x0102u      /* v1.02：1 Mbps、协议2、无 App 版本字段 */
+#define OTA_BOOT_VERSION       0x0103u      /* v1.03：入口检查 + 每次复位救援窗口 */
 
 /* ---- App 侧触发 / 备份寄存器标志（DR1/DR2 留给 FACTORY_RESET 闪灯） ---- */
 #define OTA_TRIGGER_ADDR       167u
@@ -60,6 +60,7 @@
 #define OTA_STATUS_BAD_OFFSET  6u
 #define OTA_STATUS_FLASH_ERR   7u
 #define OTA_STATUS_CRC_ERR     8u
+#define OTA_STATUS_BAD_IMAGE   9u
 
 typedef struct
 {

@@ -1,6 +1,6 @@
 # MG996Pro 烧录/DXL 上位机测试计划
 
-适用范围：`flash_ui/` 浏览器服务、Release 固件、固定 1 Mbps 的协议 2 Bootloader。
+适用范围：`flash_ui/` 浏览器服务、Release 固件、固定 1 Mbps 的协议 2 Bootloader（版本 `0x0103`）。
 
 ## 前提
 
@@ -56,15 +56,24 @@
 ## 4. OTA 与版本显示
 
 1. 选 Release `.bin`，确认页面不提供版本输入，也不显示镜像版本。
-2. 当前固件版本 2，点击“开始升级”。
-3. 观察日志：DXL 触发、1 Mbps Bootloader、`proto=2`、`ver=0x0102`、
-   擦除、142 页发送、校验、重启。
-  4. 升级成功后页面自动重读设备，Firmware Version 应为 2（来自 DXL 寄存器 6）。
-5. 将 `firmware/fw_version.h` 改为 3 并重新编译；页面仍不显示镜像版本，
+2. 选择 `firmware/build/bootloader/bootloader.bin`、`firmware/build/firmware_debug.bin`
+   或任意非 App 文件后点击升级：应在 DXL 触发前报“镜像检查失败”，设备继续运行 App，
+   不进入擦除。
+3. 选回 Release `.bin`。
+4. 当前固件版本 2，点击“开始升级”。
+5. 观察日志：DXL 触发、1 Mbps Bootloader、`proto=2`、`ver=0x0103`、
+   擦除、144 页发送、校验、重启。
+6. 升级成功后页面自动重读设备，Firmware Version 应为 2（来自 DXL 寄存器 6）。
+7. 将 `firmware/fw_version.h` 改为 3 并重新编译；页面仍不显示镜像版本，
    升级完成后设备寄存器 6 应为 3（验证版本来自固件编译常量）。
-6. 再执行一次 OTA，配置（如 MovingThreshold）应保持不变。
-7. 烧 Bootloader only 使 App 无效，勾选“直接连接 Bootloader”，
+8. 再执行一次 OTA，配置（如 MovingThreshold）应保持不变。
+9. 烧 Bootloader only 使 App 无效，勾选“直接连接 Bootloader”，
    用 `--no-trigger` 等价路径完成升级并重新显示版本。
+10. 救援窗口：勾选“直接连接 Bootloader”开始升级，再在 8 秒等待期内复位/上电设备；
+    Bootloader 应在 500 ms 窗口内应答并完成升级，日志显示 `ver=0x0103`。
+    App 入口/向量表无效时会直接停在 Bootloader，无需抢窗口。
+11. 入口/向量表检查拒绝明显错误文件；Bootloader END 对自洽 CRC 的错误镜像返回
+    `BAD_IMAGE (9)`，设备保持 Bootloader，可重新升级修复。
 
 本机实测通过；1 Mbps Bootloader 的 OTA 约 3.5 秒，不包含手动选文件时间。
 

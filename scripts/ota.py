@@ -6,6 +6,9 @@
      设备已经停在 Bootloader（App 无效）时也可用 --no-trigger 直接连接。
     2. Bootloader 固定 1Mbps。
     3. App 版本由固件编译常量决定，OTA 协议不传输 App 版本。
+    4. 烧入前会检查 App 入口/向量表；明显错误的 .bin 不会被发送。
+    5. Bootloader 每次正常复位留 500ms 救援窗口；--no-trigger 会等待 8 秒，
+     可在命令等待期间复位/上电设备进入该窗口。
 
 用法：
     python3 scripts/ota.py --port /dev/ttyACM0 \
@@ -32,6 +35,7 @@ except ImportError:
 OTA_SYNC0 = 0xA5
 OTA_SYNC1 = 0x5A
 OTA_HW_ID = 996
+OTA_APP_ADDR = 0x00002100
 OTA_APP_MAX_SIZE = 0xCF00
 OTA_PAGE_SIZE = 256
 OTA_BOOT_BAUD = 1000000
@@ -56,6 +60,7 @@ STATUS = {
     6: "BAD_OFFSET",
     7: "FLASH_ERR",
     8: "CRC_ERR",
+    9: "BAD_IMAGE",
 }
 
 
@@ -72,6 +77,37 @@ def dxl_frame(dxl_id, inst, param=b""):
     body = b"\xFF\xFF\xFD\x00" + bytes([dxl_id, len(param) + 3, 0, inst]) + param
     c = crc16_dxl(body)
     return body + bytes([c & 0xFF, c >> 8])
+
+
+def validate_app_image(image):
+    """拒绝明显不是 Release App 的镜像。
+
+    当前 App 链接在 0x2100，_start 必须是一条跳入本镜像的 RISC-V JAL。
+    CRC 自洽只能证明传输完整，不能证明入口代码会被正确执行；这里仅做
+    入口布局检查，最后的运行可靠性由 Bootloader 的复位救援窗口兜底。
+    """
+    if len(image) < 8:
+        raise ValueError("镜像过短：不足 App 入口/向量表")
+    insn = struct.unpack_from("<I", image, 0)[0]
+    if (insn & 0x7F) != 0x6F or ((insn >> 7) & 0x1F) != 0:
+        raise ValueError(
+            "不是 MG996Pro App 镜像：0x2100 入口不是 RISC-V JAL 跳转指令")
+    if struct.unpack_from("<I", image, 4)[0] != OTA_APP_ADDR:
+        raise ValueError(
+            "不是 MG996Pro App 镜像：向量表首项不是 0x%08X（链接地址不符）" %
+            OTA_APP_ADDR)
+    imm = (((insn >> 31) & 0x1) << 20) | \
+          (((insn >> 12) & 0xFF) << 12) | \
+          (((insn >> 20) & 0x1) << 11) | \
+          (((insn >> 21) & 0x3FF) << 1)
+    if imm & (1 << 20):
+        imm -= (1 << 21)
+    target = OTA_APP_ADDR + imm
+    end = OTA_APP_ADDR + len(image)
+    if target < OTA_APP_ADDR + 4 or target >= end or (target & 1):
+        raise ValueError(
+            "不是 MG996Pro App 镜像：入口跳转目标 0x%08X 不在有效镜像范围"
+            " [0x%08X, 0x%08X)" % (target, OTA_APP_ADDR + 4, end))
 
 
 def open_port(port, baud, timeout=0.05):
@@ -260,6 +296,7 @@ def ota_update(raw, image, log=None, progress=None):
         raise ValueError("镜像文件为空")
     if len(image) > OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" % (len(image), OTA_APP_MAX_SIZE))
+    validate_app_image(image)
     crc = zlib.crc32(image) & 0xFFFFFFFF
     log("镜像 %d 字节，CRC32=0x%08X" % (len(image), crc))
 
@@ -306,7 +343,7 @@ def main():
                     choices=[9600, 57600, 115200, 1000000, 2000000, 3000000, 4000000],
                     help="App 当前 DXL 波特率（默认 4Mbps）")
     ap.add_argument("--no-trigger", action="store_true",
-                    help="不发 DXL 升级触发帧，直接连接已处于 Bootloader 的设备")
+                    help="不发触发帧；连接已处于 Bootloader 的设备，或等待 App 复位/上电")
     args = ap.parse_args()
 
     try:
@@ -317,12 +354,21 @@ def main():
         return 2
 
     try:
+        validate_app_image(image)
+    except ValueError as e:
+        print("镜像检查失败：%s" % e, file=sys.stderr)
+        return 2
+
+    try:
         if not args.no_trigger:
             # App 可能以自定义波特率运行；先按该波特率触发，再切换 Bootloader。
             with open_port(args.port, args.app_baud) as p:
                 send_ota_trigger(p, args.id, args.app_baud)
             time.sleep(0.25)
-        p, raw, hello, boot_baud = open_bootloader(args.port)
+        else:
+            print("直接等待 Bootloader；如果 App 仍在运行，请在等待期间复位设备。")
+        p, raw, hello, boot_baud = open_bootloader(
+            args.port, timeout=8.0 if args.no_trigger else 2.0)
         try:
             print("连接 Bootloader @ %d bps" % boot_baud)
             parse_hello(hello)

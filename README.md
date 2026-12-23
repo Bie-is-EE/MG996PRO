@@ -24,7 +24,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 - **三环串级控制**：10 kHz 电流环 → 速度环 → 位置环，带位置积分死区、死区保持、增益归一化和力矩关闭/故障时高阻滑行
 - **完整的测量链**：ADC 连续采样 + DMA 窗口平均、NTC 温度、母线电压、14 位磁编码器和二阶 PLL 测速
 - **Dynamixel Protocol 2.0 从站**（正式版）：按 XL330-M288 控制表实现常用寄存器（含 Profile 轨迹、Homing、限位、Sync/Bulk、Factory Reset 等），Model Number = 1200
-- **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 1 Mbps 轻量裸协议和 WCH 快速页编程写入；固件版本由编译常量定义，CRC32 校验后提交描述页
+- **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 1 Mbps 轻量裸协议和 WCH 快速页编程写入；烧入前检查 App 入口/向量表，每次正常复位留 500 ms 救援窗口；固件版本由编译常量定义
 - **MG996Pro调试**（`host_ui/`）：Python 标准库 HTTP 服务 + pyserial + 内嵌浏览器页面；支持 Linux / Windows，可打包成 Windows exe；支持实时曲线、参数整定、阶跃测试、带宽扫频、突发采集示波器、总线压测
 - **烧录/DXL 上位机**（`flash_ui/`）：多舵机扫描与固件版本显示、MG996Pro 自定义寄存器读取、原始地址读写、单台 TTL OTA
 - **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
@@ -179,7 +179,9 @@ bash host_ui/start.sh 8081
 `0x0800F000` 的配置追加日志。App 通过 DXL 写 RAM 地址 `167=1` 触发升级，
 Bootloader 固定使用 1 Mbps 轻量裸帧协议；版本号由 `firmware/fw_version.h`
 的编译常量定义，OTA 协议不传输 App 版本，烧入工具也不能修改版本号。
-Release App 当前版本为 2。
+Release App 当前版本为 2。烧入前会检查 App 入口指令和向量表布局；
+Bootloader 每次正常复位会留 500 ms 救援窗口，窗口内收到合法 HELLO 就留在
+OTA，因此误选明显错误镜像之外、运行后卡死的 App 也能通过 TTL 恢复。
 
 ```bash
 # 首次安装：一次性烧 Bootloader + 合法描述页 + Release App
@@ -188,6 +190,10 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 # 日常升级：App 运行中，工具先用 DXL 地址 167 触发复位
 python3 scripts/ota.py --port /dev/ttyACM0 \
     --image firmware/build/release/firmware_release.bin
+
+# 救援：先启动命令，再复位/上电设备，等待 Bootloader 的救援窗口
+python3 scripts/ota.py --port /dev/ttyACM0 --no-trigger \
+    --image firmware/build/release/firmware_release.bin
 ```
 
 限制：
@@ -195,7 +201,7 @@ python3 scripts/ota.py --port /dev/ttyACM0 \
 - 单槽、无 A/B；更新中断后需要上位机重新发送，不会自动回退旧 App
 - 仅 Release 支持 OTA；Debug 仍直接烧 `0x00000000`，会覆盖 Bootloader
 - Bootloader 无 ID 寻址；单台升级时其它设备可留在总线上运行 App，但必须保证只有目标处于 Bootloader、关闭其它设备的 Bus Watchdog、暂停其它 DXL 主站
-- 无签名/加密，不防降级
+- 无签名/加密，不防降级；入口检查也不能证明运行期不会跑飞
 - Bootloader 自身更新仍需 WCH-Link
 - 首次安装或部分 OpenOCD 烧写流程可能擦除配置页，正常 OTA 不会
 

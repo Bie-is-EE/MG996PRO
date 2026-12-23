@@ -353,7 +353,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       <div class="tab-head">
         <div>
           <h2 class="tab-title">Release 固件升级（TTL OTA）</h2>
-            <p class="tab-desc">App 运行中以 DXL 地址 167 触发；App 损坏时勾选“直接连接 Bootloader”。版本号由设备固件常量决定，镜像无需携带版本；烧入工具不能修改。</p>
+            <p class="tab-desc">App 运行中以 DXL 地址 167 触发；烧入前检查 App 入口/向量表。App 损坏时勾选“直接连接 Bootloader”；Bootloader 每次正常复位留 500 ms 救援窗口。版本号由设备固件常量决定，镜像无需携带版本。</p>
         </div>
       </div>
       <div class="ota-form">
@@ -373,11 +373,12 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       <div id="otaFileInfo" class="file-name">尚未选择镜像</div>
       <label class="check-line">
         <input id="otaNoTrigger" type="checkbox">
-        直接连接 Bootloader（App 已损坏 / 上一次升级中断，发送 DXL 触发不会生效）
+        直接连接 Bootloader（App 已损坏 / 上一次升级中断，发送 DXL 触发不会生效；等待 8 秒，期间可复位设备进入救援窗口）
       </label>
       <div class="warn-box">
           当前 Bootloader 无 ID 寻址，只允许目标舵机进入 Bootloader。其它设备可以保持在总线上运行 App；
           请关闭它们的 Bus Watchdog，并暂停其它 DXL 主站通信。新 Bootloader 1 Mbps；
+          明显错误的镜像（Bootloader/Debug/普通数据等）会被入口/向量表检查拒绝；
           升级成功后 Firmware Version 通过 DXL 寄存器 6 从设备读取。
       </div>
       <div class="ota-actions">
@@ -408,7 +409,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   "use strict";
 
   const $ = id => document.getElementById(id);
-  const FLASH_UI_API_VERSION = 4;
+  const FLASH_UI_API_VERSION = 5;
 // 必须与 flash_server.py 的 API_VERSION 同步
   const BAUD_LIST = [
     [4000000, "4 Mbps"], [1000000, "1 Mbps"], [2000000, "2 Mbps"],

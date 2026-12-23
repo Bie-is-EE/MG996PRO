@@ -6,6 +6,7 @@
 - 只支持 Release 构建通过 TTL OTA；Debug 仍用 WCH-Link 直连烧录
 - Bootloader 固定 1 Mbps，无 ID 寻址；不支持旧 4 Mbps Bootloader
 - App 通过 DXL 写触发器进入 Bootloader；App 损坏时 Bootloader 自动停留
+- App 入口/向量表布局检查；每次正常复位有 500 ms OTA 救援窗口
 - 支持 CRC32、型号（HW ID）、大小校验；不做签名/加密
 - 固件版本由编译常量决定；OTA 描述页/BEGIN 协议不携带 App 版本
 - 更新期间不改配置追加日志（`0x0800F000`）
@@ -50,9 +51,14 @@ Bootloader 与 App 使用不同的 startup：
 - App CRC32 覆盖 `0x00002100` 起的 `app_size` 字节
 - 传输协议里的 CRC 同样使用标准 CRC-32（IEEE，Python `zlib.crc32`）
 - 描述页 **最后写入**；写成功后 Bootloader 才认为 App 可启动
-- 上电时 Bootloader 校验描述页 magic/格式/型号/大小/header CRC/app CRC
+- 上电时 Bootloader 校验描述页 magic/格式/型号/大小/header CRC/app CRC，
+  并检查 App 入口布局
+- 入口检查绑定当前 startup/linker 约定：`0x2100` 为跳入镜像的 RISC-V JAL，
+  `0x2104` 向量表首项为 `0x00002100`；修改启动布局时必须同步更新
+  `scripts/ota.py` 和 Bootloader 的检查逻辑
 - 描述页不保存 App 版本；App 版本由固件代码里的编译常量决定
-- 没有数字签名；CRC 只保证传输/Flash 完整性，不能防恶意固件
+- 没有数字签名；CRC 只保证传输/Flash 完整性，不能防恶意固件。入口检查也只能
+  拦住明显错误镜像，不能证明镜像启动后不会跑飞，因此另设启动救援窗口
 
 ### 2.1 固件版本
 
@@ -65,10 +71,16 @@ Bootloader 与 App 使用不同的 startup：
 ## 3. 启动流程
 
 1. 上电从 `0x00000000` 运行 Bootloader
-2. 读取 App 描述页并校验
-3. App 有效且没有升级请求：跳转到 `0x00002100`
-4. App 无效：进入 OTA，等待上位机连接
-5. App 通过 DXL 写触发地址：设置备份寄存器标志并复位，Bootloader 检测到标志后进入 OTA
+2. 读取 App 描述页并校验；App 入口必须是 `0x2100` 处跳入本镜像的 RISC-V JAL，
+   且 `0x2104` 向量表首项必须回到 `0x2100`
+3. App 有效且没有升级请求：Bootloader 先开 500 ms 救援窗口
+   - 窗口内收到完整、CRC 正确的 HELLO：留在 OTA，上位机可直接升级
+   - 窗口内没有 HELLO：跳转到 `0x00002100`
+4. App 无效：进入 OTA，持续等待上位机连接
+5. App 通过 DXL 写触发地址：设置备份寄存器标志并复位，Bootloader 检测到标志后
+   跳过救援窗口直接进入 OTA
+
+正常复位/上电启动因此固定增加 500 ms；进入 OTA 或触发升级不等待这个窗口。
 
 Bootloader 进入 OTA 时会读取并清除备份寄存器 `BKP_DR3/BKP_DR4` 的 magic（`0x4F54`/`0x4154`）。`BKP_DR1/DR2` 留给 FACTORY_RESET 的闪灯标志，互不冲突。
 
@@ -92,7 +104,7 @@ App 收到后：
 
 ## 5. Bootloader 协议
 
-串口：USART1 半双工 TTL，固定 **1 Mbps**，协议版本 `2`，Bootloader 版本 `0x0102`，无 ID。
+串口：USART1 半双工 TTL，固定 **1 Mbps**，协议版本 `2`，Bootloader 版本 `0x0103`，无 ID。
 Bootloader 不复用旧 4 Mbps 协议；工具只按 1 Mbps 连接。
 
 ### 5.1 帧格式
@@ -154,6 +166,7 @@ u8  reserved[3]
 | 6 | BAD_OFFSET |
 | 7 | FLASH_ERR |
 | 8 | CRC_ERR |
+| 9 | BAD_IMAGE（入口/向量表布局不符合 App 要求） |
 
 ### 5.3 更新流程
 
@@ -162,7 +175,8 @@ u8  reserved[3]
 3. 上位机发 HELLO 确认协议/硬件
 4. 发 BEGIN，Bootloader 擦除 `0x08002000–0x0800EFFF` 共 208 个 256 B 页
 5. 逐页发 DATA，Bootloader 用 WCH 快速页编程写入并回读确认
-6. 发 END，Bootloader 计算 Flash 内 App CRC 并与 BEGIN 中的值比较
+6. 发 END，Bootloader 计算 Flash 内 App CRC 并与 BEGIN 中的值比较，同时检查
+   App 入口/向量表布局；不符则返回 `BAD_IMAGE`，不写有效描述页
 7. 校验通过后写描述页（不带 App 版本），再回 OK，延时 20 ms 后复位
 8. 新 App 启动；配置页保持不变
 
@@ -226,11 +240,13 @@ python3 scripts/ota.py \
 
 - `--id`：App 当前 DXL ID（默认 1）
 - `--app-baud`：App 当前 DXL 波特率（默认 4000000）
-- `--no-trigger`：设备已经停在 Bootloader 时使用（例如首次烧完 Bootloader、App 损坏或断电恢复）
+- `--no-trigger`：设备已经停在 Bootloader 时使用（例如首次烧完 Bootloader、App 损坏或断电恢复）；
+  工具会等待 8 秒寻找 Bootloader。如果 App 仍在运行但需要救援，先启动命令，再在等待期间复位/上电设备
 - 需要 Python `pyserial`
 
 > 如果 App 运行在自定义 ID/波特率，触发阶段必须给出对应的 `--id`/`--app-baud`；
-> Bootloader 固定为 1 Mbps、无 ID。
+> Bootloader 固定为 1 Mbps、无 ID。正常复位后的救援窗口只有 500 ms，但进入
+> Bootloader 后没有超时，可以慢慢完成升级。
 > 也可以用 [`flash_ui/`](../flash_ui/README.md) 的浏览器界面完成扫描、寄存器读写和单台 OTA。
 
 ## 8. 限制
@@ -240,5 +256,7 @@ python3 scripts/ota.py \
 - 只有 Release 支持 OTA；Debug 直接烧录到 `0x00000000`，**会覆盖 Bootloader**
 - 单台升级、无 ID 寻址；多台设备可在同一总线，但只允许目标进入 Bootloader、需关闭其它设备 Bus Watchdog 并暂停其它 DXL 主站
 - 无签名/加密；不防降级
-- 触发依赖 App 还在运行；App 卡死时没有上电等待窗口，需要 WCH-Link 或擦除 App 后恢复
+- 入口/向量表检查是防止选错文件的静态检查，不保证运行期行为；运行期可靠性依靠
+  每次复位的 500 ms 救援窗口。救援窗口需要上位机在复位/上电期间发送 HELLO；
+  若 Bootloader 本身损坏，则仍需 WCH-Link
 - 首次安装/某些 OpenOCD 烧写流程可能整片擦除配置页；正常 OTA 不会

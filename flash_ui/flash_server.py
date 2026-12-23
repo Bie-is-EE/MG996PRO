@@ -22,7 +22,7 @@ import flash_core as core  # noqa: E402
 
 PAGE_PATH = Path(__file__).resolve().with_name("page.html")
 MAX_BODY = 8 * 1024 * 1024
-API_VERSION = 4
+API_VERSION = 5
 # 页面与后台的 API 版本必须同步修改
 STATE_LOCK = threading.Lock()
 TASK_LOCK = threading.Lock()
@@ -229,6 +229,7 @@ def start_ota(body):
     if len(image) > core.ota_lib.OTA_APP_MAX_SIZE:
         raise ValueError("镜像 %d 字节超过 App 区上限 %d 字节" %
                          (len(image), core.ota_lib.OTA_APP_MAX_SIZE))
+    core.ota_lib.validate_app_image(image)
     if not TASK_LOCK.acquire(False):
         raise BusyError("总线忙：请等待扫描或 OTA 完成")
     with STATE_LOCK:
