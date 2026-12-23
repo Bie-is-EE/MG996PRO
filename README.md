@@ -86,22 +86,23 @@ source scripts/env.sh
 ```bash
 source scripts/env.sh
 
-# 换工具链后建议重新验证中断返回指令
-scripts/check-interrupt-attr.sh
-
 # 调试版（默认，带遥测和 MG996Pro调试支持）
 make -C firmware
 
 # 正式版（Dynamixel 2.0 从站）
 make -C firmware MODE=release
 
+# 构建后检查：工具链属性、HPE 关闭、naked/WCH 残留、每个 IRQHandler 的序言与 mret
+scripts/check-interrupt-attr.sh
+
 # 查看体积
 make -C firmware size
 ```
 
-> `scripts/check-interrupt-attr.sh` 在 xPack GCC 下会以退出码 1 结束，并提示
-> `WCH-Interrupt-fast` 不受支持；这是预期的探测结果。本项目已采用“关闭 HPE +
-> 标准 `interrupt()`”的降级方案，换工具链后才需要重新确认。
+> xPack GCC 不支持 `WCH-Interrupt-fast`；本项目采用“关闭 HPE（INTSYSCR=0x1）+
+> 标准 `interrupt()`”的方案。检查脚本会实际反汇编构建产物中的每个
+> `*_IRQHandler`，确认有寄存器保存序言和 `mret`，并检查工程内没有 `naked`、
+> `WCH-Interrupt-fast` 或 HPE 残留；检查不通过时以非 0 退出。
 
 | 构建 | 命令 | 产物 | USART1 用途 |
 |---|---|---|---|
@@ -110,7 +111,7 @@ make -C firmware size
 | Bootloader | 随上述构建一起生成 | `firmware/build/bootloader/bootloader.{elf,hex,bin}` | App 升级时临时占用 USART1 |
 | 合并 HEX | `make -C firmware MODE=release` | `firmware/build/release/bootloader_plus_release.hex` | 首次一次性烧 Bootloader+描述页+Release App |
 
-`firmware/startup_ch32v20x_D6.S` 是 App 的启动文件（工程内副本，已打 HPE 补丁），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必反汇编确认返回指令是 `mret`。Bootloader 使用单独的 `firmware/boot_startup_ch32v20x_D6.S`，把主程序保持在 Machine 模式以便直接跳转到 App；两份启动文件不要合并。
+`firmware/startup_ch32v20x_D6.S` 是 App 的启动文件（工程内副本，已关闭 HPE、INTSYSCR=0x1），**不要改回引用 SDK 里的版本**。修改中断处理函数后，务必运行 `scripts/check-interrupt-attr.sh` 确认保存序言和 `mret`；不要使用 `naked` 或 `WCH-Interrupt-fast` 属性。Bootloader 使用单独的 `firmware/boot_startup_ch32v20x_D6.S`，把主程序保持在 Machine 模式以便直接跳转到 App；两份启动文件不要合并。
 
 ### 3. 烧写与调试
 

@@ -235,7 +235,7 @@ handle_reset:
 /* Configure pipelining and instruction prediction */
     li t0, 0x1f
     csrw 0xbc0, t0
-/* Enable interrupt nesting and hardware stack */
+/* Enable interrupt nesting; disable hardware prologue (HPE=0) */
 	li t0, 0x1
 	csrw 0x804, t0
 /* Bootloader 主程序保持在 Machine 模式：直接跳转 App 后，App 启动文件

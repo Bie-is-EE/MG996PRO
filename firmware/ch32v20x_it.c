@@ -24,6 +24,7 @@ void DMA1_Channel1_IRQHandler(void) __attribute__((interrupt()));
 void DMA1_Channel4_IRQHandler(void) __attribute__((interrupt()));
 void TIM3_IRQHandler(void) __attribute__((interrupt()));
 void DMA1_Channel2_IRQHandler(void) __attribute__((interrupt()));
+void USART1_IRQHandler(void) __attribute__((interrupt()));
 
 /* 在 main.c 中定义 */
 extern volatile uint32_t g_tim2_ticks;
@@ -74,9 +75,9 @@ void HardFault_Handler(void)
  *
  * @brief   TIM2 更新中断, 20kHz(由 g_tele_rate 决定, 默认 20000Hz)。
  *
- * @note    声明为 "WCH-Interrupt-fast" 即走硬件压栈(HPE),
- *          与 startup_ch32v20x_D6.S 中 `li t0, 0x3 / csrw 0x804, t0`
- *          开启的 HPE 相配套。两者不匹配会一进中断就跑飞。
+ * @note    本项目关闭了硬件压栈(HPE)：startup 写入 INTSYSCR=0x1，
+ *          所有中断使用标准 `interrupt()` 属性，由编译器保存/恢复寄存器。
+ *          不要把 INTSYSCR 改回 0x3，也不要把处理函数改成 naked/HPE 属性。
  *          每 500 次(20kHz 下 = 25ms)翻转一次 PA1, 用示波器/LED 即可确认中断在跑。
  *
  *          注意: main.c 里的变量 ms 不是毫秒, 它就是这个中断的 tick 计数,
@@ -310,7 +311,7 @@ void DMA1_Channel2_IRQHandler(void)
 * Function Name  : USART1_IRQHandler
 * Description    : TTL 总线接收中断(压测回环用)
 *******************************************************************************/
-/* C 侧中断处理(寄存器由 mtvec 的 HPE=3 硬件压栈保存, 这里不再软件压栈) */
+/* C 侧中断处理；USART1_IRQHandler 使用标准 interrupt 属性负责上下文保存。 */
 void bus_isr_c(void)
 {
     uint16_t st = USART1->STATR;
@@ -340,14 +341,10 @@ void bus_isr_c(void)
     }
 }
 
-/* 最小化 ISR: 只 jal 到 C 处理函数然后 mret, 不做软件压栈 */
-void USART1_IRQHandler(void) __attribute__((naked));
+/* 标准 interrupt 包装：编译器生成完整的寄存器保存/恢复序言与 mret。 */
 void USART1_IRQHandler(void)
 {
-    __asm volatile (
-        "jal ra, bus_isr_c\n"
-        "mret\n"
-    );
+    bus_isr_c();
 }
 
 /* 把连续多圈累计重新基准化到当前的 14 位单圈角度。

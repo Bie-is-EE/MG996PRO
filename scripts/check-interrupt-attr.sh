@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# 判定工具链对 CH32V203 中断属性的**真实**支持情况。
+# 判定工具链对 CH32V203 中断属性的真实支持，并检查项目本身的中断配置。
 #
-# ★ 重要 ── 为什么不能只看编译是否报错:
-#   GCC 对无法识别的 interrupt 属性参数, 只发一条 -Wattributes 警告,
-#   然后【静默忽略】整个属性。编译照样成功(退出码 0),
-#   但生成的是普通函数 —— 以 ret 返回, 而不是中断要求的 mret。
-#   配上启动文件里开启的硬件压栈(HPE), 一进中断必跑飞。
-#   所以必须反汇编检查返回指令, 不能只看退出码。
+# ★ 为什么不能只看编译是否报错:
+#   GCC 对无法识别的 interrupt 属性参数只发一条 -Wattributes 警告，
+#   然后静默忽略整个属性，编译照样退出 0，但生成的是普通函数（ret）。
+#   本项目在 xPack GCC 下采用标准 interrupt() + 关闭 HPE 的方案：
+#     - INTSYSCR(0x804) 必须是 0x1（关闭硬件压栈 HPE，保留中断嵌套）
+#     - 不允许残留 WCH-Interrupt-fast 属性
+#     - 不允许中断入口使用 naked + 手工 jal/mret
+#     - 构建后的每个 *_IRQHandler 必须有栈/ra 保存序言和 mret
 #
-# 用法: source scripts/env.sh && scripts/check-interrupt-attr.sh
+# 用法:
+#   source scripts/env.sh
+#   make -C firmware
+#   make -C firmware MODE=release
+#   scripts/check-interrupt-attr.sh
 set -uo pipefail
 
 CROSS="${CROSS_COMPILE:-riscv-none-elf-}"
@@ -43,7 +49,6 @@ EOF
         return 2
     fi
 
-    # 提取 target 函数体的反汇编(遇到空行即函数结束)
     body="$("$OD" -d "$obj" | awk '/<target>:/{f=1;next} f&&/^[[:space:]]*$/{exit} f{print}')"
 
     if printf '%s' "$body" | grep -q 'mret'; then
@@ -63,40 +68,122 @@ probe 'interrupt("WCH-Interrupt-fast")' 'interrupt("WCH-Interrupt-fast")'; WCH=$
 probe 'interrupt()'                     'interrupt()  [标准]';               PLAIN=$?
 echo
 
-echo "------------------------------------------------------------"
-echo "判定:"
+issues=0
 
-if [ "$WCH" -eq 0 ]; then
-    echo "  ✅ 支持 WCH-Interrupt-fast —— 可直接使用 WCH 官方 SDK 原样编译,"
-    echo "     并保留启动文件中 INTSYSCR=0x3 (硬件压栈 HPE 开启)。"
-    exit 0
+echo "项目检查:"
+
+if grep -RInE --exclude-dir=build --include='*.c' --include='*.h' --include='*.S' \
+        '__attribute__[[:space:]]*\(\([[:space:]]*naked' firmware; then
+    echo "  ❌ 发现 naked 中断属性（必须使用标准 interrupt()）"
+    issues=1
+else
+    echo "  ✅ 未发现 naked 中断属性"
+fi
+
+if grep -RIn --exclude-dir=build --include='*.c' --include='*.h' --include='*.S' \
+        'WCH-Interrupt-fast' firmware; then
+    echo "  ❌ 发现 WCH-Interrupt-fast 残留属性"
+    issues=1
+else
+    echo "  ✅ 未发现 WCH-Interrupt-fast 属性"
+fi
+
+hpe_check() {
+    awk '
+        /^[[:space:]]*li[[:space:]]+t0,[[:space:]]*/ { last=$0 }
+        /^[[:space:]]*csrw[[:space:]]+0x804/ {
+            seen=1
+            if (last !~ /li[[:space:]]+t0,[[:space:]]*0x1([^0-9A-Fa-f]|$)/) {
+                printf("    ❌ %s:%d: csrw 0x804 前的 t0 不是 0x1（HPE 必须关闭）\n", FILENAME, NR)
+                bad=1
+            }
+        }
+        END {
+            if (!seen) {
+                printf("    ❌ %s: 未找到 csrw 0x804\n", FILENAME)
+                bad=1
+            }
+            exit bad
+        }
+    ' "$1"
+}
+
+for f in firmware/startup_ch32v20x_D6.S firmware/boot_startup_ch32v20x_D6.S; do
+    if [ ! -f "$f" ]; then
+        echo "  ❌ 缺少启动文件: $f"
+        issues=1
+        continue
+    fi
+    if hpe_check "$f"; then
+        echo "  ✅ $f: csrw 0x804 前为 li t0,0x1（HPE 关闭）"
+    else
+        issues=1
+    fi
+done
+
+ELF_LIST=()
+for e in firmware/build/firmware_debug.elf firmware/build/release/firmware_release.elf; do
+    if [ -f "$e" ]; then
+        ELF_LIST+=("$e")
+    fi
+done
+
+if [ "${#ELF_LIST[@]}" -eq 0 ]; then
+    echo "  ❌ 没有找到构建产物 ELF；请先 make 后再检查反汇编"
+    issues=1
+else
+    HANDLERS="$(grep -RhoE --exclude-dir=build --include='*.c' \
+        '[A-Za-z_][A-Za-z0-9_]*_IRQHandler[[:space:]]*\([[:space:]]*void[[:space:]]*\)' firmware |
+        sed -E 's/[[:space:]]*\(.*//' | sort -u)"
+
+    if [ -z "$HANDLERS" ]; then
+        echo "  ❌ 未从源码中找到 *_IRQHandler"
+        issues=1
+    else
+        for e in "${ELF_LIST[@]}"; do
+            echo "  ELF: $e"
+            for h in $HANDLERS; do
+                body="$("$OD" -d "$e" --disassemble="$h" 2>/dev/null)"
+                if ! printf '%s\n' "$body" | grep -q "<$h>:"; then
+                    echo "    ❌ $h: ELF 中不存在"
+                    issues=1
+                elif ! printf '%s\n' "$body" | grep -q 'mret'; then
+                    echo "    ❌ $h: 未以 mret 返回"
+                    issues=1
+                elif ! printf '%s\n' "$body" | grep -qE 'addi[[:space:]]+sp,sp,-'; then
+                    echo "    ❌ $h: 缺少栈帧保存序言"
+                    issues=1
+                elif ! printf '%s\n' "$body" | grep -qE '\bsw[[:space:]]+ra,'; then
+                    echo "    ❌ $h: 缺少 ra 保存"
+                    issues=1
+                elif ! printf '%s\n' "$body" | grep -qE '\blw[[:space:]]+ra,'; then
+                    echo "    ❌ $h: 缺少 ra 恢复"
+                    issues=1
+                else
+                    echo "    ✅ $h: 保存/恢复序言 + mret"
+                fi
+            done
+        done
+    fi
 fi
 
 if [ "$PLAIN" -ne 0 ]; then
-    echo "  ❌ 连标准 interrupt() 都不可用 —— 工具链不正常, 请检查安装。"
-    exit 2
+    echo "  ❌ 工具链不支持标准 interrupt()，无法构建安全的中断入口"
+    issues=1
+else
+    echo "  ✅ 工具链支持标准 interrupt()"
 fi
 
-cat <<'EOF'
-  ⚠️  WCH-Interrupt-fast 不被支持
-      (本机实测: xPack riscv-none-elf-gcc 12.2.0 只警告并静默忽略)
-      必须走降级方案 —— 以下两条必须【同时】做, 只做一条会一进中断就跑飞:
+if [ "$WCH" -eq 0 ]; then
+    echo "  ℹ️ 工具链支持 WCH-Interrupt-fast，但本项目仍使用标准 interrupt() + HPE 关闭方案"
+else
+    echo "  ℹ️ WCH-Interrupt-fast 不被支持；本项目使用的标准 interrupt() + HPE 关闭方案可用"
+fi
 
-  1) 关闭硬件压栈(HPE)
-     启动文件 startup_ch32v20x_D6.S 中原文为:
-
-         /* Enable interrupt nesting and hardware stack */
-             li t0, 0x3
-             csrw 0x804, t0
-
-     CSR 0x804 = INTSYSCR, bit0 = 中断嵌套(INESTEN), bit1 = 硬件压栈(HPE)。
-     改成 `li t0, 0x1` —— 保留中断嵌套, 只关掉硬件压栈。
-
-  2) 替换中断属性
-     grep -rl 'WCH-Interrupt-fast' . | xargs sed -i \
-         's/interrupt("WCH-Interrupt-fast")/interrupt()/g'
-
-  本工程 firmware/ 下已完成上述两条。
-  改完务必重新执行本脚本, 或直接反汇编确认中断函数以 mret 结尾。
-EOF
+echo
+if [ "$issues" -eq 0 ]; then
+    echo "✅ 项目中断配置检查通过：HPE 关闭、无 naked/WCH 属性、构建产物保存/恢复序言与 mret 正常。"
+    exit 0
+fi
+echo "❌ 项目中断配置检查失败，请修复上述问题。"
 exit 1
