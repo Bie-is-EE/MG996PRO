@@ -23,6 +23,7 @@
 #define DXL_INST_ACTION          0x05
 #define DXL_INST_FACTORY_RESET   0x06
 #define DXL_INST_REBOOT          0x08
+#define DXL_INST_CONTROL_TABLE_BACKUP 0x20
 #define DXL_INST_SYNC_READ       0x82
 #define DXL_INST_SYNC_WRITE      0x83
 #define DXL_INST_BULK_READ       0x92

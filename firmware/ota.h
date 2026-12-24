@@ -20,7 +20,7 @@
 #define OTA_HEADER_ADDR_FLASH  0x08002000u
 #define OTA_APP_ADDR           0x00002100u
 #define OTA_APP_ADDR_FLASH     0x08002100u
-#define OTA_APP_MAX_SIZE       0x0000CF00u
+#define OTA_APP_MAX_SIZE       0x0000BF00u
 #define OTA_PAGE_SIZE          256u
 #define OTA_HEADER_SIZE        256u
 
@@ -28,7 +28,7 @@
 #define OTA_HEADER_MAGIC       0x544F474Du   /* "MGOT" */
 #define OTA_HEADER_VERSION     2u
 #define OTA_HW_ID              996u         /* 与 DXL Model Information 一致 */
-#define OTA_BOOT_VERSION       0x0104u      /* v1.04：跳转 App 前关闭 Bootloader 外设 */
+#define OTA_BOOT_VERSION       0x0105u      /* v1.05：为控制表备份页预留 0xE000~0xEFFF */
 
 /* ---- App 侧触发 / 备份寄存器标志（DR1/DR2 留给 FACTORY_RESET 闪灯） ---- */
 #define OTA_TRIGGER_ADDR       167u

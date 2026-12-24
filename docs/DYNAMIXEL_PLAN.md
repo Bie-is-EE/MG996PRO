@@ -181,7 +181,7 @@
 
 - 仅支持 Protocol 2.0，不实现 Protocol 1.0
 - Drive Mode 只实现 bit0（方向反转）和 bit3（写任意 Goal Value 自动使能）；其余位仅保存
-- Startup Configuration(60) 的 2/3 模式简化按 1 处理
+- 控制表备份使用 0xE000~0xEFFF 专用页；自定义 RAM 148~161 也随 Backup 保存
 - Moving Status(123) 为简化实现
 - 自动回归测试中保护动作类为 SKIP，尚未完成硬件在环验证
 - 未自动覆盖项与测试缺口以 [tests/ct_test_plan.md](../tests/ct_test_plan.md) 为准

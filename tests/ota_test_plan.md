@@ -1,7 +1,7 @@
 # Bootloader / TTL OTA 测试计划
 
 适用范围：Release App + 8 KB Bootloader，`scripts/ota.py`，串口 `MG996PRO_PORT`。
-Bootloader 固定 1 Mbps、协议版本 2、版本 `0x0104`；旧 4 Mbps Bootloader 不再兼容。Debug 不参与 OTA。
+Bootloader 固定 1 Mbps、协议版本 2、版本 `0x0105`；旧 4 Mbps Bootloader 不再兼容。Debug 不参与 OTA。
 
 ## 前提
 
@@ -18,7 +18,7 @@ export MG996PRO_PORT=/dev/serial/by-id/...
 python3 tests/ct_test.py
 ```
 
-要求 340 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
+要求 371 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
 说明：`Firmware Version(6)` 直接来自 `firmware/fw_version.h` 的编译常量；
@@ -30,9 +30,9 @@ A 组把它与源码中的 `MG_FW_VERSION` 精确比较，并检查广播 PING �
 1. App 正常运行，执行 DXL 写地址 167=1；或先烧 Bootloader、App 无效时直接上电。
    - 另测 `WRITE addr=165,data=[0,0,1]` 和 `addr=166,size=2,value=0x0100`：必须返回错误且不进入 Bootloader；只有整帧成功的 167=1 才触发。
 2. 以固定 1 Mbps 发送 HELLO。
-3. 检查返回：protocol=2、bootloader_version=`0x0104`、hw_id=996、
-   max_app_size=52992、app_valid=1。
-4. 工具连接日志应显示 `proto=2`、`ver=0x0104`、1 Mbps。
+3. 检查返回：protocol=2、bootloader_version=`0x0105`、hw_id=996、
+   max_app_size=48896、app_valid=1。
+4. 工具连接日志应显示 `proto=2`、`ver=0x0105`、1 Mbps。
 
 ## 合并 HEX 首次烧录
 
@@ -48,7 +48,7 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 - 描述页 `header_version=2`，不包含 `app_version` 字段
 - 描述页的 app CRC32 与 `firmware_release.bin` 一致
 - 描述页 header CRC32 校验通过
-- 不包含 0x0800F000 配置页；整片烧录后配置可能恢复默认
+- 不包含 0x0800E000 备份页、0x0800F000 配置页；整片烧录后配置和备份可能丢失
 
 本机 OpenOCD 实测通过。
 
@@ -64,11 +64,12 @@ python3 scripts/ota.py \
 
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
-- Bootloader HELLO protocol=2、版本 `0x0104`、app_valid=1（App 有效、由触发进入）
-- 镜像为普通 Release .bin（当前 38,028 B，无尾部元数据）
-- 发送 153 页完成
+- Bootloader HELLO protocol=2、版本 `0x0105`、app_valid=1（App 有效、由触发进入）
+- 镜像为普通 Release .bin（当前 40,708 B，无尾部元数据）
+- 发送 160 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
+- OTA 前后 `Backup Ready(147)` 保持为 1，控制表备份页未被擦除
 - OTA 日志不显示镜像版本，也不传输 App 版本
 - 约 3.5 s（1 Mbps，本机实测）
 - 触发、收发、CRC、描述页提交全流程无超时
@@ -84,7 +85,7 @@ python3 scripts/ota.py \
 
 - 让 App 触发进入 Bootloader
 - BEGIN 使用错误的 app_crc32（正确值 xor 1）
-- 发送完整 153 页，END 必须返回 `CRC_ERR (8)`
+- 发送完整 160 页，END 必须返回 `CRC_ERR (8)`
 - 描述页不得变为有效；随后用正确镜像重新 OTA 成功
 
 本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。
@@ -98,13 +99,20 @@ python3 scripts/ota.py \
 - 随后用 `--no-trigger` 重刷 Release 成功，App 正常启动。
 - 入口检查条件：`0x2100` 为跳入镜像的 RISC-V JAL，`0x2104` 向量表首项为 `0x00002100`。
 
+## Bootloader 布局升级
+
+- `0x0104` 的 OTA 擦除终点为 `0x0800F000`，会覆盖新增的 `0xE000` 备份页；
+  启用控制表备份前必须先通过 WCH-Link 升级到 `0x0105`。
+- `0x0105` 把 App 最大大小降到 `0xBF00`，OTA 只擦除到 `0x0800DFFF`；
+  备份页/配置页保持不变。
+
 本机实测：主机在触发前拒绝 Bootloader/Debug 镜像；低层 END 返回状态 9，随后重刷成功。
 
 ## 每次复位的救援窗口
 
 - 正常复位/上电，没有上位机发送 HELLO：等待 500 ms 后 App 正常启动，DXL 可用。
 - 先执行 `scripts/ota.py --no-trigger`，再在上位机等待的 8 秒内复位/上电设备：
-  工具应收到 Bootloader HELLO 并进入 OTA；日志显示 `ver=0x0104`。
+  工具应收到 Bootloader HELLO 并进入 OTA；日志显示 `ver=0x0105`。
 - 救援窗口内只有完整且 CRC 正确的 HELLO 才接管；窗口不会因普通总线噪声延长。
 - App 描述页/入口无效时 Bootloader 不跳转，持续等待，不需要抢窗口。
 - 由 DXL 167 触发进入 Bootloader 时跳过救援窗口。
@@ -123,7 +131,7 @@ python3 scripts/ota.py \
 - 反汇编确认 Bootloader 跳到 0x2100 前调用 `USART_DeInit`/`DMA_DeInit`/`TIM_DeInit`
   并清 NVIC；App `main` 开头包含同一组复位调用。
 
-本机实测：全量回归 340 PASS；Bootloader/App 反汇编路径确认包含上述清理。
+本机实测：全量回归 371 PASS；Bootloader/App 反汇编路径确认包含上述清理。
 
 ## 中断/掉电恢复
 
@@ -175,7 +183,7 @@ scripts/debug.sh reset
 ## 保护边界（后续可补自动化）
 
 - 错误 hw_id 的 BEGIN：返回 `BAD_HW (5)`，不擦 Flash
-- app_size 超过 52,992：返回 `BAD_SIZE (4)`
+- app_size 超过 48,896：返回 `BAD_SIZE (4)`
 - DATA offset 非 256 对齐：返回 `BAD_OFFSET (6)`
 - 重发上一页 DATA：返回 OK，不重复编程 Flash
 - 描述页 app CRC 不符时上电：Bootloader 不跳 App，停留 OTA

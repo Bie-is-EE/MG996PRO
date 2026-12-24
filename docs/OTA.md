@@ -9,7 +9,7 @@
 - App 入口/向量表布局检查；每次正常复位有 500 ms OTA 救援窗口
 - 支持 CRC32、型号（HW ID）、大小校验；不做签名/加密
 - 固件版本由编译常量决定；OTA 描述页/BEGIN 协议不携带 App 版本
-- 更新期间不改配置追加日志（`0x0800F000`）
+- 更新期间不改控制表备份页（`0x0800E000`）和配置追加日志（`0x0800F000`）
 
 ## 1. Flash 布局
 
@@ -19,10 +19,11 @@
 |---|---|---:|---|
 | `0x00000000–0x00001FFF` | `0x08000000` | 8 KB | Bootloader |
 | `0x00002000–0x000020FF` | `0x08002000` | 256 B | App 描述页（提交标记） |
-| `0x00002100–0x0000EFFF` | `0x08002100` | 52,992 B | App 代码 |
+| `0x00002100–0x0000DFFF` | `0x08002100` | 48,896 B | App 代码 |
+| `0x0000E000–0x0000EFFF` | `0x0800E000` | 4 KB | 控制表备份页，OTA 不动 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 38,028 B，App 区余量约 14.6 KiB。Debug App 占 61,776 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 40,708 B，App 区余量 8,188 B。Debug App 占 61,776 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -110,7 +111,7 @@ App 收到后：
 
 ## 5. Bootloader 协议
 
-串口：USART1 半双工 TTL，固定 **1 Mbps**，协议版本 `2`，Bootloader 版本 `0x0104`，无 ID。
+串口：USART1 半双工 TTL，固定 **1 Mbps**，协议版本 `2`，Bootloader 版本 `0x0105`，无 ID。
 Bootloader 不复用旧 4 Mbps 协议；工具只按 1 Mbps 连接。
 
 ### 5.1 帧格式
@@ -179,12 +180,12 @@ u8  reserved[3]
 1. 上位机写 DXL 地址 167=1，App 复位
 2. Bootloader 进入 OTA
 3. 上位机发 HELLO 确认协议/硬件
-4. 发 BEGIN，Bootloader 擦除 `0x08002000–0x0800EFFF` 共 208 个 256 B 页
+4. 发 BEGIN，Bootloader 擦除 `0x08002000–0x0800DFFF` 共 192 个 256 B 页
 5. 逐页发 DATA，Bootloader 用 WCH 快速页编程写入并回读确认
 6. 发 END，Bootloader 计算 Flash 内 App CRC 并与 BEGIN 中的值比较，同时检查
    App 入口/向量表布局；不符则返回 `BAD_IMAGE`，不写有效描述页
 7. 校验通过后写描述页（不带 App 版本），再回 OK，延时 20 ms 后复位
-8. 新 App 启动；配置页保持不变
+8. 新 App 启动；备份页和配置页保持不变
 
 DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的写指针，Bootloader 直接回 OK，不重复写 Flash。ACK 丢失后上位机重发最后一页是安全的。
 
@@ -196,12 +197,12 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 38,028 B）：
+实测（Release 40,708 B）：
 
 - 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成
 - 错误 App CRC32：END 返回 `CRC_ERR`，描述页仍无效
-- OTA 前后 `MovingThreshold`、ID、模式等配置页值保持
+- OTA 前后 `MovingThreshold`、ID、模式等配置页值以及 `Backup Ready` 保持
 
 ## 7. 编译、首次安装和日常升级
 
@@ -223,7 +224,7 @@ make -C firmware MODE=release
 设为 `0x08000000`。版本号在 `firmware/fw_version.h` 中修改后重新编译；
 描述页和合并 HEX 不保存、也不需要覆盖版本号。
 
-首次安装（会擦除部分或全部 Flash，配置页可能丢失）：
+首次安装（会擦除部分或全部 Flash，备份页/配置页可能丢失）：
 
 ```bash
 # 一次性烧 Bootloader + 描述页 + Release App
@@ -232,7 +233,7 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 也可以分两步：先烧 `bootloader/bootloader.elf`，再用
 `scripts/ota.py --no-trigger` 写入 App；合并 HEX 只是把这两步预打包，
-不包含 `0x0800F000` 的配置页。
+不包含 `0x0800E000` 的备份页和 `0x0800F000` 的配置页。
 
 日常升级（App 正在运行）：
 
@@ -258,11 +259,11 @@ python3 scripts/ota.py \
 ## 8. 限制
 
 - 单 App 槽，更新失败不会自动回退到旧 App；需要上位机重新发送
-- Bootloader 自身不能通过 TTL 升级，只能 WCH-Link；升级 Bootloader 可能影响配置页
+- Bootloader 自身不能通过 TTL 升级，只能 WCH-Link；升级 Bootloader 可能影响备份页/配置页
 - 只有 Release 支持 OTA；Debug 直接烧录到 `0x00000000`，**会覆盖 Bootloader**
 - 单台升级、无 ID 寻址；多台设备可在同一总线，但只允许目标进入 Bootloader、需关闭其它设备 Bus Watchdog 并暂停其它 DXL 主站
 - 无签名/加密；不防降级
 - 入口/向量表检查是防止选错文件的静态检查，不保证运行期行为；运行期可靠性依靠
   每次复位的 500 ms 救援窗口。救援窗口需要上位机在复位/上电期间发送 HELLO；
   若 Bootloader 本身损坏，则仍需 WCH-Link
-- 首次安装/某些 OpenOCD 烧写流程可能整片擦除配置页；正常 OTA 不会
+- 首次安装/某些 OpenOCD 烧写流程可能整片擦除备份页/配置页；正常 OTA 不会

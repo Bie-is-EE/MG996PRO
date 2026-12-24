@@ -5,6 +5,8 @@
 
 测试脚本：[`ct_test.py`](ct_test.py)
 
+本机最终回归：**371 PASS / 0 FAIL / 6 SKIP**（含 B2 组 31 项）。
+
 ## 1. 环境与前提
 
 - 固件：`release`（Bootloader 安装在 0x0000，App 在 0x2100；本测试只通过 DXL 验证 App）
@@ -38,6 +40,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 |---|---|---|
 | A | 识别与协议入口：Model Number/Model Info/Firmware/Protocol、广播 PING、错误 ID | 读值正确；错误 ID 不应答 |
 | B | EEPROM + RAM 默认值（全部实现项） | 与当前固件约定默认值一致 |
+| B2 | Control Table Backup(0x20)、Backup Ready(147)、Startup Configuration(60) bit0/bit1、上电 RAM Restore、Restore EEPROM、Factory Reset 保留备份 | 备份/恢复内容正确；bit0/bit1 语义与 XL330 一致；Factory Reset 后备份仍可用 |
 | C | ROM Lock：Torque=1 写 EEPROM | 返回 err=7；RAM 可写 |
 | D | RAM 项逐项写→读→恢复（增益、FF、Profile、Goal 等） | 读回等于写入 |
 | E | 位置模式基本运动 | Goal Position 到位，状态正确 |
@@ -91,7 +94,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 44–47 | Velocity Limit | B/T/U | 位置环速度上限（U6）；速度模式 Goal Velocity 有效值钳位（U7） |
 | 48–51 | Max Position Limit | B/T/U | 单圈目标高于上限被钳位 |
 | 52–55 | Min Position Limit | B/T/U | 单圈目标低于下限被钳位 |
-| 60 | Startup Configuration | B/U | 置 1 重启后自动使能；再清 0 |
+| 60 | Startup Configuration | B/U/B2 | bit0 控制上电使能、bit1 控制上电 RAM Restore；测试 0/1/2/3 四种组合 |
 | 62 | PWM Slope | B/T/O | 写入/持久化；斜坡对输出的影响未通过控制表观测 |
 | 63 | Shutdown | B/T | 仅寄存器读写；掩码停机动作跳过 |
 | 64 | Torque Enable | B/E/F/Q/R/U | 使能、关闭、DriveMode bit3 写 Goal 自动使能 |
@@ -124,7 +127,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 140–143 | Position Trajectory | U | Profile 运动中读到多个中间值 |
 | 144/145 | Present Input Voltage | F | 30~100 (0.1 V) |
 | 146 | Present Temperature | F | 0~100 ℃ |
-| 147 | Backup Ready | F | 可读 |
+| 147 | Backup Ready | F/B2 | 无有效备份=0；备份后=1；Factory Reset/OTA 后仍为 1 |
 | 168–222 | Indirect Address 1..28 | B/N | 官方默认 224..251；目标范围 64~251；28 组逐组写到 LED(65) |
   | 224–251 | Indirect Data 1..28 | B/N | 默认 0；自映射时可作普通 RAM；通过各 Indirect Data 写/读 LED |
 
@@ -152,6 +155,31 @@ XL330 e-Manual 的 Drive Mode(10) bit3 描述为“收到给定命令时，若 T
 - EEPROM 修改后立即 Torque Enable=1：保存应推迟到 Torque=0；关闭扭矩后保存成功
 - 配置保存进行期间 Torque Enable=1：写请求成功但暂时保持关闭，保存结束后才使能
 - 保存期间切模式/REBOOT/Factory Reset/OTA/Bus Watchdog 应取消延后使能
+
+### B2 控制表备份 / RAM Restore
+
+`ct_test.py` 在最终清理前执行 B2 组：
+
+- 写入一组非默认 RAM 值（Velocity/Position 增益、Feedforward、Profile、
+  Indirect Address、自定义 148~161 中的字段），先发错误固定值确认
+  `0x20` 返回 DATA_RANGE，再发 `P1=0x01 + "CTRL"` 备份，确认应答成功且
+  `Backup Ready(147)=1`；
+- 修改这组 RAM 值，然后分别测试 `Startup Configuration(60)`：
+  - `2`：重启恢复备份 RAM，不上电使能；
+  - `3`：重启恢复备份 RAM，并使能；
+  - `1`：不恢复备份 RAM（回到默认值），只使能；
+  - `0`：既不恢复也不使能；
+- 恢复后 DXL 读回 78/84/90/108/168/149/156/158/160，覆盖增益、FF、Profile、
+  Indirect Address 和自定义参数；
+- 修改 TempLimit 和 StartupConfig 后发送 `0x20` `P1=0x02 + "CTRL"`，
+  确认自动重启并恢复 EEPROM 快照；
+- Factory Reset 后确认 `Backup Ready=1`，再用备份恢复 EEPROM。
+
+不在本自动脚本中执行、需单独验证的项目：
+
+- 备份页跨 TTL OTA 保持不变（已手工验证：OTA 前后 `Backup Ready=1`）；
+- 备份进行中掉电、单槽 CRC 损坏后的回退；当前实现为双槽交错 + seq/CRC；
+- 整片 Flash 擦除会清除备份页（配置日志页同理），整片烧录前需另行保存配置和备份。
 
 ### Y 多字节写入事务 / OTA 边界
 

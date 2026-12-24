@@ -199,6 +199,49 @@ typedef char dxl_cfg_size_check[(sizeof(dxl_cfg_t) == 204u) ? 1 : -1];
 
 typedef char dxl_cfg_slots_check[(DXL_CFG_SLOTS == 20u) ? 1 : -1];
 
+/* ==================== 控制表备份区 ====================
+ * 0x0800E000~0x0800EFFF 专门保存 Control Table Backup(0x20) 快照。
+ * 与配置日志页(0xF000)分开：配置日志满页擦除、Factory Reset、OTA 都不应
+ * 破坏备份；备份格式和字节偏移也不依赖配置日志的 204B 槽格式。
+ * 页内使用 2 个 256B 交错槽；单槽用 256B fast page erase/program，
+ * 写失败或掉电时另一槽仍保留上一份有效备份。 */
+#define DXL_BACKUP_ADDR          0x0800E000u
+#define DXL_BACKUP_SLOT_SIZE     0x100u
+#define DXL_BACKUP_SLOTS         2u
+#define DXL_BACKUP_MAGIC         0x504B424Du     /* 内存字节 "MBKP" */
+#define DXL_BACKUP_VERSION       1u
+#define DXL_BACKUP_PAYLOAD_LEN   156u
+#define DXL_BACKUP_CRC_COVER     252u            /* 最后 4 字节是 CRC 字段 */
+
+/* payload 内的固定布局，由 Backup/Restore 两端共享。
+ * 0..63    EEPROM 全部 64 字节
+ * 64..67   Velocity PI (76..79)
+ * 68..73   Position PID (80..85)
+ * 74..77   Feedforward (88..91)
+ * 78..85   Profile Acc/Vel (108..115)
+ * 86..141  Indirect Addresses 1..28 (168..223)
+ * 142..155 自定义参数 148..161（含新增电流环参数）
+ * 该布局一旦变更必须提升 DXL_BACKUP_VERSION。 */
+#define BK_OFF_EEPROM      0u
+#define BK_OFF_VEL_GAINS   64u
+#define BK_OFF_POS_GAINS   68u
+#define BK_OFF_FF          74u
+#define BK_OFF_PROFILE     78u
+#define BK_OFF_INDIRECT    86u
+#define BK_OFF_CUSTOM      142u
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t payload_len;
+    uint32_t seq;
+    uint8_t  payload[DXL_BACKUP_PAYLOAD_LEN];
+    uint8_t  reserved[84];          /* 填充到 252B，保持兼容留白 */
+    uint32_t crc32;                 /* 覆盖前 252 字节 */
+} dxl_backup_t;
+
+typedef char dxl_backup_size_check[(sizeof(dxl_backup_t) == DXL_BACKUP_SLOT_SIZE) ? 1 : -1];
+
 typedef struct {
     uint8_t  valid;          /* 1 = 找到一个 CRC 有效的记录 */
     uint8_t  valid_count;    /* 当前页中 CRC 有效的记录数 */
@@ -211,6 +254,8 @@ static dxl_cfg_log_t s_cfg_log = { 0u, 0u, 0xFFu, 0u, 0u };
 static volatile uint8_t s_reboot_req = 0u;   /* 1 = REBOOT(0x08) 待执行 */
 static volatile uint8_t s_ota_reboot_req = 0u; /* 1 = 进 Bootloader 的 OTA */
 static volatile uint8_t s_factory_reset_req = 0u; /* 1 = 等配置落盘后自动重启 */
+static volatile uint8_t s_restore_eeprom_reboot_req = 0u; /* 1 = Restore EEPROM 已落盘，待重启 */
+static volatile uint8_t s_backup_ready = 0u;      /* Backup Ready(147) */
 static volatile uint8_t s_cfg_dirty = 0u;
 /* 最近一次落盘结果: 0=未写过 1=成功 2=擦除失败 3=写入失败
  * 4=写入回读不符 5=擦除后回读仍非擦除态 */
@@ -241,9 +286,9 @@ static uint16_t s_reg_len   = 0u;
 static uint8_t  s_reg_data[16];
 
 /* ---- Startup Configuration(60) ----
- * 0 = 上电不使能(默认)
- * 1 = 上电自动使能, Goal = 当前位置
- * 2/3 = 上电自动使能(简化按 1 处理) */
+ * bit0 = 上电自动使能(Torque On)
+ * bit1 = 上电从备份区恢复 RAM
+ * 取值 0..3；bit1 不再被误当作自动使能。 */
 static volatile uint8_t s_startup_cfg = 0u;
 static volatile uint8_t s_secondary_id = 255u;
 /* 当前请求是否发给 Secondary ID: 不回状态包, 且不能写 EEPROM */
@@ -269,6 +314,10 @@ static void dxl_cfg_load(void);             /* 实现在文件末尾 */
 static void dxl_reset_goal_limits(void);   /* 实现在文件末尾 */
 static void dxl_reapply_opmode(void);      /* 实现在文件末尾 */
 static void dxl_indirect_defaults(void);   /* 实现在下面 */
+static void dxl_backup_init(void);         /* 扫描备份页，初始化 Backup Ready */
+static void dxl_backup_restore_ram(void);  /* Startup Configuration bit1 */
+static uint8_t dxl_backup_write_current(void);
+static uint8_t dxl_backup_restore_eeprom(void);
 extern int32_t enc_rebase_multiturn(void);    /* 在 ch32v20x_it.c */
 
 /* 位置类模式(3/4/5)统一使用【连续】位置反馈, 避免回绕歧义;
@@ -292,6 +341,7 @@ void dxl_init(void)
 {
     /* 先应用 Flash 里保存的配置(ID/波特率/OpMode 等) */
     dxl_cfg_load();
+    dxl_backup_init();
     s_rxlen  = 0;
     s_hdr    = 0;
     s_frames = 0;
@@ -323,13 +373,17 @@ void dxl_init(void)
      * Goal Current 还是 Current Limit 作限幅), 必须在恢复模式之后调用。 */
     dxl_reset_goal_limits();             /* Goal Current/PWM 初始化为 Limit 值 */
 
+    /* Startup Configuration(60) bit1: 在模式默认值和增益复位之后、
+     * 上电扭矩之前恢复备份 RAM（官方 RAM 项 + 自定义参数）。 */
+    if((s_startup_cfg & 0x02u) != 0u) { dxl_backup_restore_ram(); }
+
     /* 手册: 上电/重启时 Present Position 重置为一圈内的绝对值
      * -> 内部连续位置重基准到当前 th14(此时还没有目标, 无需偏移)。 */
     (void)enc_rebase_multiturn();
 
-    /* Startup Configuration(60): 0 = 不使能(默认), 1/2/3 = 上电自动使能,
-     * 且 Goal Position 对齐当前位置(避免上电瞬间猛冲)。 */
-    if(s_startup_cfg != 0u)
+    /* Startup Configuration(60) bit0: 只有 bit0=1 才上电使能；bit1 只负责
+     * 恢复 RAM，不能顺带把扭矩打开。 */
+    if((s_startup_cfg & 0x01u) != 0u)
     {
         /* 【安全】非位置类模式(PWM/速度/电流)不能直接使能:
          * dxl_reset_goal_limits() 刚把 Goal PWM 设成 PWM Limit(885=100%)、
@@ -756,7 +810,7 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
             *out = (uint8_t)t;
             return 1u;
         }
-        case 147u:                       *out = 0u;      return 1u;   /* Backup Ready */
+        case 147u:                       *out = s_backup_ready; return 1u; /* Backup Ready */
 
         default:                         *out = 0u;      return 0u;
     }
@@ -1219,6 +1273,42 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                 }
                 err = dxl_tx_end();
                 s_reg_valid = 0u;
+            }
+            if(id != DXL_BROADCAST_ID) { dxl_send(id, err, 0, 0u); }
+            break;
+        }
+
+        /* Control Table Backup (0x20): P1=1 备份，P1=2 恢复 EEPROM。
+         * 官方要求 Torque=0；固定参数高 4 字节 "CTRL" (43 54 52 4C)。 */
+        case DXL_INST_CONTROL_TABLE_BACKUP:
+        {
+            uint8_t err = 0u;
+            if(plen != 5u || param[0] == 0u ||
+               param[1] != 0x43u || param[2] != 0x54u ||
+               param[3] != 0x52u || param[4] != 0x4Cu)
+            {
+                err = (plen != 5u) ? DXL_ERR_DATA_LENGTH : DXL_ERR_DATA_RANGE;
+            }
+            else if(param[0] != 0x01u && param[0] != 0x02u)
+            {
+                err = DXL_ERR_DATA_RANGE;
+            }
+            else if((param[0] == 0x02u) && (s_req_secondary != 0u))
+            {
+                /* 官方 Secondary ID 不能修改 EEPROM；Restore EEPROM 立即拒绝。 */
+                err = DXL_ERR_ACCESS;
+            }
+            else if(ctrl_enabled() != 0u || s_cfg_saving != 0u)
+            {
+                err = DXL_ERR_RESULT_FAIL;
+            }
+            else if(param[0] == 0x01u)
+            {
+                if(dxl_backup_write_current() == 0u) { err = DXL_ERR_RESULT_FAIL; }
+            }
+            else
+            {
+                if(dxl_backup_restore_eeprom() == 0u) { err = DXL_ERR_RESULT_FAIL; }
             }
             if(id != DXL_BROADCAST_ID) { dxl_send(id, err, 0, 0u); }
             break;
@@ -1755,6 +1845,232 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
     dxl_goal_torque_update(addr, end);
 }
 
+/* ==================== 控制表备份实现 ==================== */
+
+static uint32_t dxl_backup_crc32(const uint8_t *data, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t i;
+
+    while(len != 0u)
+    {
+        crc ^= *data++;
+        for(i = 0u; i < 8u; i++)
+        {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+        }
+        len--;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static uint8_t dxl_backup_record_valid(const dxl_backup_t *r)
+{
+    if(r->magic != DXL_BACKUP_MAGIC)       { return 0u; }
+    if(r->version != DXL_BACKUP_VERSION)   { return 0u; }
+    if(r->payload_len != DXL_BACKUP_PAYLOAD_LEN) { return 0u; }
+    if(r->crc32 != dxl_backup_crc32((const uint8_t *)r, DXL_BACKUP_CRC_COVER))
+    {
+        return 0u;
+    }
+    return 1u;
+}
+
+static void dxl_backup_read_slot(uint8_t slot, dxl_backup_t *out)
+{
+    const void *addr = (const void *)(DXL_BACKUP_ADDR +
+                                      (uint32_t)slot * DXL_BACKUP_SLOT_SIZE);
+    (void)memcpy(out, addr, sizeof(dxl_backup_t));
+}
+
+static uint8_t dxl_backup_find_latest(dxl_backup_t *out)
+{
+    uint8_t  i, found = 0u, best_slot = 0xFFu;
+    uint32_t best_seq = 0u;
+    dxl_backup_t tmp;
+
+    for(i = 0u; i < DXL_BACKUP_SLOTS; i++)
+    {
+        dxl_backup_read_slot(i, &tmp);
+        if(dxl_backup_record_valid(&tmp) == 0u) { continue; }
+        if((found == 0u) || (tmp.seq > best_seq))
+        {
+            found = 1u;
+            best_seq = tmp.seq;
+            best_slot = i;
+            if(out != NULL) { (void)memcpy(out, &tmp, sizeof(dxl_backup_t)); }
+        }
+    }
+    (void)best_slot;
+    return found;
+}
+
+static void dxl_backup_scan_ready(void)
+{
+    s_backup_ready = dxl_backup_find_latest(NULL) ? 1u : 0u;
+}
+
+static void dxl_backup_init(void)
+{
+    dxl_backup_scan_ready();
+}
+
+static void dxl_backup_capture_range(dxl_backup_t *r, uint16_t off,
+                                     uint16_t addr, uint16_t len)
+{
+    uint16_t k;
+    uint8_t  b;
+
+    for(k = 0u; k < len; k++)
+    {
+        b = 0u;
+        (void)dxl_table_get((uint16_t)(addr + k), &b);
+        r->payload[off + k] = b;
+    }
+}
+
+static void dxl_backup_restore_range(const dxl_backup_t *r, uint16_t off,
+                                     uint16_t addr, uint16_t len)
+{
+    uint16_t k;
+
+    for(k = 0u; k < len; k++)
+    {
+        s_ct_ovr[addr + k] = r->payload[off + k];
+        ct_mark((uint16_t)(addr + k));
+    }
+}
+
+static uint8_t dxl_backup_erase_slot(uint8_t slot)
+{
+    uint32_t addr = DXL_BACKUP_ADDR + (uint32_t)slot * DXL_BACKUP_SLOT_SIZE;
+    uint32_t i;
+
+    __disable_irq();
+    FLASH_Unlock_Fast();
+    FLASH_ErasePage_Fast(addr);
+    FLASH_Lock_Fast();
+    __enable_irq();
+
+    for(i = 0u; i < (DXL_BACKUP_SLOT_SIZE / 4u); i++)
+    {
+        volatile const uint32_t *p =
+            (volatile const uint32_t *)(addr + i * 4u);
+        if(*p != DXL_CFG_ERASED_WORD) { return 0u; }
+    }
+    return 1u;
+}
+
+static uint8_t dxl_backup_program_slot(uint8_t slot, const dxl_backup_t *rec)
+{
+    uint32_t addr = DXL_BACKUP_ADDR + (uint32_t)slot * DXL_BACKUP_SLOT_SIZE;
+
+    __disable_irq();
+    FLASH_Unlock_Fast();
+    FLASH_ProgramPage_Fast(addr, (uint32_t *)rec);
+    FLASH_Lock_Fast();
+    __enable_irq();
+
+    return (memcmp((const void *)addr, rec, sizeof(dxl_backup_t)) == 0u) ? 1u : 0u;
+}
+
+/* 由当前生效的控制表生成一份备份；EEPROM 和 RAM 都只取当前值。
+ * 返回 1 = 已把新记录写入备份页，0 = Flash 操作失败。 */
+static uint8_t dxl_backup_write_current(void)
+{
+    static dxl_backup_t rec;
+    dxl_backup_t tmp;
+    uint8_t  v0, v1, target;
+    uint32_t seq0 = 0u, seq1 = 0u, seq;
+
+    dxl_backup_read_slot(0u, &tmp);
+    v0 = dxl_backup_record_valid(&tmp);
+    seq0 = v0 ? tmp.seq : 0u;
+
+    dxl_backup_read_slot(1u, &tmp);
+    v1 = dxl_backup_record_valid(&tmp);
+    seq1 = v1 ? tmp.seq : 0u;
+
+    if(v0 != 0u && v1 != 0u)
+    {
+        target = (seq0 <= seq1) ? 0u : 1u;   /* 覆盖较旧的一份，保留最新 */
+    }
+    else if(v0 != 0u) { target = 1u; }
+    else              { target = 0u; }
+
+    seq = (seq0 > seq1) ? seq0 : seq1;
+    if(seq == 0xFFFFFFFFu) { seq = 1u; }
+    else                    { seq++; }
+
+    (void)memset(&rec, 0xFF, sizeof(rec));
+    rec.magic       = DXL_BACKUP_MAGIC;
+    rec.version     = DXL_BACKUP_VERSION;
+    rec.payload_len = DXL_BACKUP_PAYLOAD_LEN;
+    rec.seq         = seq;
+
+    dxl_backup_capture_range(&rec, BK_OFF_EEPROM,   0u,   DXL_EEPROM_LEN);
+    dxl_backup_capture_range(&rec, BK_OFF_VEL_GAINS, 76u, 4u);
+    dxl_backup_capture_range(&rec, BK_OFF_POS_GAINS, 80u, 6u);
+    dxl_backup_capture_range(&rec, BK_OFF_FF,        88u, 4u);
+    dxl_backup_capture_range(&rec, BK_OFF_PROFILE,   108u, 8u);
+    dxl_backup_capture_range(&rec, BK_OFF_INDIRECT,  168u, 56u);
+    dxl_backup_capture_range(&rec, BK_OFF_CUSTOM,    148u, 14u);
+    rec.crc32 = dxl_backup_crc32((const uint8_t *)&rec, DXL_BACKUP_CRC_COVER);
+
+    if(dxl_backup_erase_slot(target) == 0u) { return 0u; }
+    if(dxl_backup_program_slot(target, &rec) == 0u) { return 0u; }
+    s_backup_ready = 1u;
+    return 1u;
+}
+
+/* Startup Configuration bit1：把备份的 RAM 项写回覆盖层，并重新下发到控制层。
+ * 必须在 dxl_reset_goal_limits() 的模式默认复位之后调用。 */
+static void dxl_backup_restore_ram(void)
+{
+    dxl_backup_t rec;
+
+    if(dxl_backup_find_latest(&rec) == 0u) { return; }
+
+    dxl_backup_restore_range(&rec, BK_OFF_VEL_GAINS, 76u, 4u);
+    dxl_backup_restore_range(&rec, BK_OFF_POS_GAINS, 80u, 6u);
+    dxl_backup_restore_range(&rec, BK_OFF_FF,        88u, 4u);
+    dxl_backup_restore_range(&rec, BK_OFF_PROFILE,   108u, 8u);
+    dxl_backup_restore_range(&rec, BK_OFF_INDIRECT,  168u, 56u);
+    dxl_backup_restore_range(&rec, BK_OFF_CUSTOM,    148u, 14u);
+
+    /* 复用正常 WRITE 的换算/夹紧逻辑下发到控制环。四个区间均不含 Goal，
+     * 不会因 dxl_goal_torque_update 意外打开扭矩。 */
+    dxl_apply_goals(76u, 10u);       /* Velocity PI / Position PID */
+    dxl_apply_goals(88u, 4u);        /* Feedforward */
+    dxl_apply_goals(108u, 8u);       /* Profile Acceleration/Velocity */
+    dxl_apply_goals(148u, 14u);      /* 自定义 RAM 参数 + 电流环参数 */
+}
+
+/* Restore EEPROM (0x20 P1=2)：把备份的 EEPROM 快照写回覆盖层，置 dirty，
+ * 由 dxl_cfg_poll 先落盘再复位。ID/Baud 不能在回包前改，所以这里保留当前
+ * s_id/s_baud；重启后 dxl_cfg_load() 会从恢复后的配置加载新的 ID/Baud。 */
+static uint8_t dxl_backup_restore_eeprom(void)
+{
+    dxl_backup_t rec;
+    uint16_t a;
+
+    if(dxl_backup_find_latest(&rec) == 0u) { return 0u; }
+
+    for(a = 0u; a < DXL_EEPROM_LEN; a++)
+    {
+        if((ct_attr[a] & 0x02u) == 0u) { continue; }
+        s_ct_ovr[a] = rec.payload[BK_OFF_EEPROM + a];
+        ct_mark(a);
+    }
+
+    s_cfg_torque_pending = 0u;
+    s_cfg_dirty    = 1u;
+    s_cfg_dirty_ms = (uint16_t)(DXL_WD_NOW_MS() - DXL_CFG_SETTLE_MS);
+    s_cfg_retry    = 0u;
+    s_restore_eeprom_reboot_req = 1u;
+    return 1u;
+}
+
 /* ---------------- 事务式写入 ----------------
  * 所有 WRITE/SYNC_WRITE/BULK_WRITE/ACTION 先把本帧要写的目标地址和值收集起来，
  * 完整验证地址、权限、ROM Lock、范围和映射目标后，再按原顺序统一提交。
@@ -1841,6 +2157,7 @@ static uint8_t dxl_tx_validate(uint16_t addr, uint8_t val)
         case DXL_ADDR_RETURN_DELAY:  if(val > 254u)            { return DXL_ERR_DATA_LIMIT; } break;
         case DXL_ADDR_DRIVE_MODE:    if(val > 13u)             { return DXL_ERR_DATA_LIMIT; } break;
         case DXL_ADDR_OP_MODE:       if(val > 16u)             { return DXL_ERR_DATA_LIMIT; } break;
+        case 60u:                    if(val > 3u)              { return DXL_ERR_DATA_LIMIT; } break;
         case DXL_ADDR_PROTOCOL_TYPE: if(val < 2u || val > 22u) { return DXL_ERR_DATA_LIMIT; } break;
         case DXL_ADDR_TEMP_LIMIT:    if(val > 100u)            { return DXL_ERR_DATA_LIMIT; } break;
         /* Max/Min Voltage Limit: 低字节 30~150，高字节恒为 0。 */
@@ -2626,7 +2943,8 @@ static void dxl_cfg_apply_pending_torque(void)
     s_cfg_torque_pending = 0u;
     if((p & 1u) == 0u) { return; }
     if((s_reboot_req != 0u) || (s_ota_reboot_req != 0u) ||
-       (s_factory_reset_req != 0u))
+       (s_factory_reset_req != 0u) ||
+       (s_restore_eeprom_reboot_req != 0u))
     {
         return;
     }
@@ -2690,6 +3008,17 @@ void dxl_cfg_poll(void)
         /* 保存过程中内嵌的 DXL 处理可能又修改了 EEPROM；
          * 新 dirty 需要等下一轮去抖后另写一条记录。 */
         if(s_cfg_dirty != 0u) { return; }
+    }
+
+    /* Control Table Backup(0x20) 的 EEPROM 恢复：
+     * 恢复后的 EEPROM 必须先通过正常配置日志落盘，再允许重启。 */
+    if(s_restore_eeprom_reboot_req != 0u)
+    {
+        if((s_cfg_dirty == 0u) && (s_txq_cnt == 0u))
+        {
+            s_restore_eeprom_reboot_req = 0u;
+            NVIC_SystemReset();
+        }
     }
 
     if(s_factory_reset_req != 0u)

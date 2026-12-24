@@ -19,8 +19,11 @@ XL330-M288 的控制表进行调试。
 - 支持的 Operating Mode：0（Current）、1（Velocity）、3（Position）、
   4（Extended Position）、5（Current-based Position）、16（PWM）
 - 支持的协议指令：PING(0x01)、READ(0x02)、WRITE(0x03)、REG_WRITE(0x04)、
-  ACTION(0x05)、FACTORY_RESET(0x06)、REBOOT(0x08)、SYNC_READ(0x82)、
+  ACTION(0x05)、FACTORY_RESET(0x06)、REBOOT(0x08)、
+  CONTROL_TABLE_BACKUP(0x20)、SYNC_READ(0x82)、
   SYNC_WRITE(0x83)、BULK_READ(0x92)、BULK_WRITE(0x93)
+- 控制表备份、Restore EEPROM、Backup Ready 和上电 RAM Restore 见
+  [CONTROL_TABLE_BACKUP.md](CONTROL_TABLE_BACKUP.md)
 - 自动测试覆盖见 [tests/ct_test_plan.md](../tests/ct_test_plan.md) 第 4 节
 
 ## 说明
@@ -170,9 +173,6 @@ XL330-M288 的控制表进行调试。
 |---|---|---|
 | Drive Mode(10) bit2：Profile Configuration | 支持速度型 / 时间型两种 Profile | **未实现**；始终按速度型 Profile 处理，bit2 只保存不生效 |
 | Profile Acceleration(108) 时间型 | 按时间（ms）解释 | **未实现**；只按 `rev/min²` 解释 |
-| Startup Configuration(60) bit1：RAM Restore | 支持上电恢复 RAM 备份 | **未实现**；当前值 2/3 按 1 处理（仅上电自动使能） |
-| Backup Ready(147) / RAM 备份恢复 | 支持备份并指示恢复状态 | **未实现**；Backup Ready 恒为 0，无 RAM 备份区 |
-| Control Table Backup(0x20) | X330 系列 Fw v46+ 支持 | **未实现** |
 | Fast Sync Read(0x8A) / Fast Bulk Read(0x9A) | X330 系列 Fw v46+ 支持 | **未实现** |
 | Clear(0x10) | Protocol 2.0 通用指令（多圈位置复位等） | **未实现** |
 | Byte Stuffing（`0xFF 0xFF 0xFD` 后插入 `0xFD`） | Protocol 2.0 要求的收发转义 | **未实现** |
@@ -204,6 +204,8 @@ XL330-M288 的控制表进行调试。
 说明：
 
 - 148~161 是普通 RAM 参数，写入立即生效，重启后恢复编译默认值；不进入配置日志，不掉电保存。
+  需要持久化时使用 [Control Table Backup](CONTROL_TABLE_BACKUP.md)（0x20）显式备份，
+  并由 Startup Configuration(60) bit1 控制上电恢复。
 - 149~152 是 0~255 无符号字节参数，内部控制层必须按无符号值读取，不能把 >=128 的值符号扩展为负数。
 - 156~161 是 16 位小端参数，写入后立即下发到电流环；超出范围会被夹紧，
   DXL 读回与控制层实际生效值一致。Kp/Ki/α 的单位与 host_ui 参数帧 25/26/27 一致。
@@ -235,7 +237,8 @@ EEPROM 区 = **地址 0~63，共 64 字节**。寄存器宽度有 1/2/4 字节�
 
 ## 配置保存（Flash 追加日志）
 
-配置保存在 `0x0800F000` 的最后一个 4KB Flash 页中，按槽位追加：
+配置保存在 `0x0800F000` 的 4KB Flash 页中，按槽位追加（`0x0800E000` 是独立的
+控制表备份页，两者互不覆盖）：
 
 - 页大小 4096 B，槽位大小 204 B，共 20 个槽位（剩余 16 B）
 - 每个槽位：`magic(4) + seq(4) + crc(4) + ct[64] + ext[128]`

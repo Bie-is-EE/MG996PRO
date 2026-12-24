@@ -30,7 +30,7 @@
 #define BOOT_RESCUE_WINDOW_US     500000u
 
 #define BOOT_OTA_FIRST_PAGE       OTA_HEADER_ADDR_FLASH
-#define BOOT_OTA_END_ADDR         0x0800F000u   /* 配置页从 0x0800F000 开始，绝不擦 */
+#define BOOT_OTA_END_ADDR         0x0800E000u   /* 0xE000 起是备份页/配置页，绝不擦 */
 
 /* s_rx: cmd/seq/len(4B) + payload(最多260B)，后面另读4B CRC */
 static uint8_t  s_rx[4u + OTA_MAX_FRAME_PAYLOAD] __attribute__((aligned(4)));

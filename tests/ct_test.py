@@ -1023,6 +1023,133 @@ def test_voltage_startup(d):
     d.write(63, [sh0])
     time.sleep(0.7)
 
+def test_backup_restore(d):
+    """B2: Control Table Backup(0x20) / Startup Configuration RAM Restore。"""
+    print("\n=== B2 控制表备份 / 上电 RAM 恢复 / Restore EEPROM ===")
+    d.write(64, [0]); time.sleep(0.15)
+    d.write(11, [3]); time.sleep(0.3)          # 位置模式，便于安全地上力矩
+    d.write(60, [0]); time.sleep(0.7)          # 备份快照里 StartupConfig=0
+
+    base_temp = rd(d, 31, 1)
+    base_cur  = rd(d, 38, 2)
+    check("B2", "读取备份前 EEPROM 基线", base_temp is not None and base_cur is not None,
+          "temp=%s cur=%s" % (base_temp, base_cur))
+
+    vals_a = {
+        78: 2500, 84: 600, 90: 50, 108: 100, 168: 225,
+        149: 55, 156: 1500, 158: 5500, 160: 800,
+    }
+    vals_b = {
+        78: 2600, 84: 700, 90: 60, 108: 120, 168: 226,
+        149: 60, 156: 1600, 158: 5600, 160: 700,
+    }
+    defaults = {
+        78: 3000, 84: 800, 90: 0, 108: 0, 168: 224,
+        149: 70, 156: 2000, 158: 6000, 160: 400,
+    }
+    sizes = {108: 4, 149: 1}
+
+    def put(vals):
+        bad = 0
+        for a, v in vals.items():
+            e = wr(d, a, v, sizes.get(a, 2))
+            if e != 0:
+                bad += 1
+        return bad
+
+    def get():
+        return {a: rd(d, a, sizes.get(a, 2)) for a in vals_a}
+
+    def reboot_and_wait():
+        p, _ = d.xfer(frame(d.id, 0x08), 0.3)
+        time.sleep(2.5)
+        return p is not None and p[8] == 0 and d.ping()
+
+    # 错误固定值必须被拒绝。
+    p, _ = d.xfer(frame(d.id, 0x20, b"\x01CTRM"), 0.8)
+    check("B2", "0x20 错误固定值返回 DATA_RANGE",
+          p is not None and p[8] == 4, "resp=%s" % (p[8] if p else "无应答"))
+
+    check("B2", "写入备份用非默认 RAM 值", put(vals_a) == 0, "")
+    p, _ = d.xfer(frame(d.id, 0x20, b"\x01CTRL"), 0.8)
+    check("B2", "0x20 P1=1 备份成功",
+          p is not None and p[8] == 0, "resp=%s" % (p[8] if p else "无应答"))
+    check("B2", "备份后 Backup Ready(147)=1", rd(d, 147, 1) == 1,
+          "读到 %s" % rd(d, 147, 1))
+
+    check("B2", "写入备份后要覆盖的 RAM 值", put(vals_b) == 0, "")
+    check("B2", "覆盖值读回", get() == vals_b, "读到 %s" % get())
+
+    # 60=2：只恢复 RAM，不使能。
+    d.write(60, [2]); time.sleep(0.8)
+    check("B2", "60=2 REBOOT 后在线", reboot_and_wait(), "")
+    check("B2", "60=2 RAM 从备份恢复", get() == vals_a, "读到 %s" % get())
+    check("B2", "60=2 不自动使能", rd(d, 64, 1) == 0, "读到 %s" % rd(d, 64, 1))
+
+    # 60=3：恢复 RAM 并使能；位置模式目标对齐当前位置，安全。
+    d.write(60, [3]); time.sleep(0.8)
+    check("B2", "60=3 REBOOT 后在线", reboot_and_wait(), "")
+    check("B2", "60=3 自动使能", rd(d, 64, 1) == 1, "读到 %s" % rd(d, 64, 1))
+    check("B2", "60=3 RAM 仍从备份恢复", get() == vals_a, "读到 %s" % get())
+    d.write(64, [0]); time.sleep(0.1)
+
+    # 60=1：不恢复 RAM，只使能；RAM 应为固件/模式默认值。
+    d.write(60, [1]); time.sleep(0.8)
+    check("B2", "60=1 REBOOT 后在线", reboot_and_wait(), "")
+    check("B2", "60=1 自动使能", rd(d, 64, 1) == 1, "读到 %s" % rd(d, 64, 1))
+    check("B2", "60=1 不恢复备份 RAM", get() == defaults, "读到 %s" % get())
+    d.write(64, [0]); time.sleep(0.1)
+
+    d.write(60, [0]); time.sleep(0.8)
+    check("B2", "60=0 REBOOT 后在线", reboot_and_wait(), "")
+    check("B2", "60=0 不使能", rd(d, 64, 1) == 0, "读到 %s" % rd(d, 64, 1))
+
+    # P1=2：恢复 EEPROM 后自动重启。先改掉 TempLimit，并置 60=2 以便验证
+    # 恢复后的 60 回到快照中的 0。
+    diff_temp = (base_temp + 1) if base_temp < 100 else (base_temp - 1)
+    check("B2", "制造 EEPROM 差异", wr(d, 31, diff_temp, 1) == 0, "")
+    d.write(60, [2]); time.sleep(0.8)
+    p, _ = d.xfer(frame(d.id, 0x20, b"\x02CTRL"), 1.0)
+    check("B2", "0x20 P1=2 恢复 EEPROM 应答成功",
+          p is not None and p[8] == 0, "resp=%s" % (p[8] if p else "无应答"))
+    cyc = wait_reboot_cycle(d, 6.0)
+    check("B2", "Restore EEPROM 后自动重启", cyc is not None, "")
+    if d.ping():
+        check("B2", "Restore EEPROM 恢复 TempLimit",
+              rd(d, 31, 1) == base_temp,
+              "期望=%s 读到=%s" % (base_temp, rd(d, 31, 1)))
+        check("B2", "Restore EEPROM 恢复 StartupConfig=0",
+              rd(d, 60, 1) == 0, "读到 %s" % rd(d, 60, 1))
+        check("B2", "Restore EEPROM 恢复 CurrentLimit",
+              rd(d, 38, 2) == base_cur, "期望=%s 读到=%s" % (base_cur, rd(d, 38, 2)))
+    else:
+        check("B2", "Restore EEPROM 后在线", False, "PING 无应答")
+
+    # Factory Reset 不擦除备份页，之后还能用备份恢复 EEPROM。
+    p, _ = d.xfer(frame(d.id, 0x06, b"\x02"), 0.3)
+    check("B2", "FACTORY_RESET 0x02 应答成功",
+          p is not None and p[8] == 0, "resp=%s" % (p[8] if p else "无应答"))
+    cyc = wait_reboot_cycle(d, 6.0)
+    check("B2", "FACTORY_RESET 后自动重启", cyc is not None, "")
+    if d.ping():
+        check("B2", "FACTORY_RESET 后 Backup Ready 仍为 1",
+              rd(d, 147, 1) == 1, "读到 %s" % rd(d, 147, 1))
+        check("B2", "FACTORY_RESET 确实清掉 EEPROM",
+              rd(d, 31, 1) == 70, "TempLimit=%s" % rd(d, 31, 1))
+        p, _ = d.xfer(frame(d.id, 0x20, b"\x02CTRL"), 1.0)
+        check("B2", "FACTORY_RESET 后 Restore EEPROM 成功",
+              p is not None and p[8] == 0, "resp=%s" % (p[8] if p else "无应答"))
+        cyc = wait_reboot_cycle(d, 6.0)
+        check("B2", "FACTORY_RESET 后 Restore EEPROM 自动重启", cyc is not None, "")
+        if d.ping():
+            check("B2", "FACTORY_RESET 后从备份恢复 TempLimit",
+                  rd(d, 31, 1) == base_temp,
+                  "期望=%s 读到=%s" % (base_temp, rd(d, 31, 1)))
+    else:
+        check("B2", "FACTORY_RESET 后在线", False, "PING 无应答")
+
+    d.write(60, [0]); time.sleep(0.2)
+
 def test_factory_reset_options(d):
     print("\n=== P2 FACTORY_RESET 0x01/0x02/广播保护 ===")
     d.write(64, [0]); time.sleep(0.15)
@@ -1557,6 +1684,7 @@ def main():
     test_custom_regs(d)
     test_write_transactions(d)
     test_voltage_startup(d)
+    test_backup_restore(d)
     final_cleanup(d)
 
     print("\n=== 保护动作类测试(本轮按要求跳过) ===")

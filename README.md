@@ -169,6 +169,7 @@ bash host_ui/start.sh 8081
 
 - [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md)
 - [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md)
+- [docs/CONTROL_TABLE_BACKUP.md](docs/CONTROL_TABLE_BACKUP.md)
 
 只读 Ping / 总线扫描可使用 Dynamixel Wizard 2.0；完整控制表回归测试见
 [tests/ct_test.py](tests/ct_test.py)（需要烧录 release 固件，并通过环境变量
@@ -177,7 +178,9 @@ bash host_ui/start.sh 8081
 ### 6. TTL OTA 升级
 
 正式版采用 8 KB 常驻 Bootloader + 单 App 槽，App 从 `0x2100` 开始；OTA 不动
-`0x0800F000` 的配置追加日志。App 通过 DXL 写 RAM 地址 `167=1` 触发升级，
+`0x0800E000` 的控制表备份页和 `0x0800F000` 的配置追加日志。备份/RAM Restore
+见 [docs/CONTROL_TABLE_BACKUP.md](docs/CONTROL_TABLE_BACKUP.md)。App 通过 DXL
+写 RAM 地址 `167=1` 触发升级，
 Bootloader 固定使用 1 Mbps 轻量裸帧协议；版本号由 `firmware/fw_version.h`
 的编译常量定义，OTA 协议不传输 App 版本，烧入工具也不能修改版本号。
 Release App 当前版本为 2。烧入前会检查 App 入口指令和向量表布局；
