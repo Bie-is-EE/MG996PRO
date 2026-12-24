@@ -58,7 +58,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能）、LED、StartupConfig | 各项实际行为符合代码语义 |
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
-| X | 自定义 RAM 参数 | 148~155 默认值、写读回、范围校验；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
+| X | 自定义 RAM 参数 | 148~155 字节参数、156~161 电流环 16 位参数默认值/写读回/夹紧；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
 | Y | 多字节写入事务 / OTA 边界 | WRITE/SYNC/BULK/ACTION/间接写入失败不留半值；跨 167 但整帧失败的写不触发 OTA |
 | Y3 | 上电电压保护不误报 | 6.0~7.0V 供电、上限 7.0V，REBOOT 后无扭矩也不应出现 VOLT(bit0) |
   | Z | 最终清理 | FACTORY_RESET 自动重启后 ID/模式/扭矩/默认值正确 |
@@ -164,18 +164,19 @@ XL330 e-Manual 的 Drive Mode(10) bit3 描述为“收到给定命令时，若 T
 
 ### Y2 自定义参数内部控制层实际值（需 WCH-Link）
 
-在仅跑 `tests/ct_test.py` 之外，另用脚本验证 149~152 确实以无符号值进入控制层：
+在仅跑 `tests/ct_test.py` 之外，另用脚本验证 149~152 以及 156~161 确实进入控制层：
 
 ```bash
 MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
 ```
 
-- 分别向 149(PDB)/150(PHOLD)/151(PDIG)/152(PDIH) 写入 0/127/128/200/255；
-- 通过 OpenOCD 读取 RAM 中的 `s_pdb`/`s_hold_ma`/`s_db_igate`/`s_db_ighyst`，
-  要求与写入值一致（不只看 DXL 覆盖层读回）；
+- 149~152：分别向 149(PDB)/150(PHOLD)/151(PDIG)/152(PDIH) 写入 0/127/128/200/255，
+  通过 OpenOCD 读取 `s_pdb`/`s_hold_ma`/`s_db_igate`/`s_db_ighyst`，要求与写入值一致；
+- 156~161：写 Kp/Ki/LPF 的常规值、上限值和越界值，读取 RAM 中的
+  `s_kp`/`s_ki`/`s_lp` 浮点值，确认缩放、夹紧以及 DXL 读回都正确；
 - 脚本先校验运行镜像的 App 描述页 size/CRC 与 Release ELF/bin 一致；
-- 测试关闭 Torque 并保持关闭，结束后恢复 149~152 原值。
-- 本机实测：20 PASS / 0 FAIL（0/127/128/200/255 × 4 个寄存器）。
+- 测试关闭 Torque 并保持关闭，结束后恢复 149~152 / 156~161 原值。
+- 本机实测：32 PASS / 0 FAIL。
 
 ### Y3 上电电压保护不误报（需实际母线在 6.0~7.0V）
 
@@ -216,7 +217,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
 2. **PWM Slope** 斜坡对实际输出的影响无法通过控制表读数直接观测；只验证寄存器读写和持久化。
 3. **Return Delay Time** 只验证寄存器读写；响应时延未单独统计。
 4. **Protocol Type** 仅支持 2.0；写入寄存器值可读回，但协议栈不切换。
-  5. **自定义 RAM 参数** 148~155 只验证默认值、读写和范围校验，不逐个验证其对控制环的最终效果；死区开关只验证写入/读回；165~166 原始编码器角度仅用于 U8 方向验证。
+  5. **自定义 RAM 参数** 148~155 只验证默认值、读写和范围校验，不逐个验证其对控制环的最终效果；156~161 另由内部脚本验证实际浮点值；死区开关只验证写入/读回；165~166 原始编码器角度仅用于 U8 方向验证。
 6. ID/Baud 的掉电持久化未单独重启验证；EEPROM 持久化用 PWMSlope(62) 代表项验证。
 7. 控制器协议错误帧（CRC 错、未知指令、非法长度等）未作为控制表项测试。
   8. 旧配置日志诊断已移除；W 组只从外部验证多次保存、PING 响应和重启后保留最新配置，不再检查内部槽位/序号或页擦除次数；半条记录/擦除瞬间掉电恢复仍不作自动注入测试。

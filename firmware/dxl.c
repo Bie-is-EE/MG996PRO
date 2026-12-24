@@ -28,6 +28,44 @@
 #define DXL_FW_VERSION     ((uint8_t)MG_FW_VERSION)
 #define DXL_PROTOCOL_TYPE  2u       /* 仅 Protocol 2.0 */
 
+/* ---- 电流环自定义 RAM 参数（地址 156~161） ----
+ * 与遥测参数帧的电流环单位一致，便于上位机/示波器和 DXL 自定义寄存器对照：
+ *   CUR_KP  = 原始值 ×0.001  (默认 2000 -> 2.000 duty/mA)
+ *   CUR_KI  = 原始值 ×0.1    (默认 6000 -> 600.0)
+ *   CUR_LPF = 原始值 ×0.0001 (默认 400  -> α=0.04)
+ * 寄存器是 RAM 参数，写入立即生效，重启恢复默认；超出范围时由控制层夹紧。 */
+#define DXL_CUR_KP_ADDR    156u
+#define DXL_CUR_KI_ADDR    158u
+#define DXL_CUR_LPF_ADDR   160u
+#define DXL_CUR_KP_MAX     10000u   /* Kp = 10.000 */
+#define DXL_CUR_KI_MAX     30000u   /* Ki = 3000.0 */
+#define DXL_CUR_LPF_MIN    100u     /* α = 0.0100 */
+#define DXL_CUR_LPF_MAX    10000u   /* α = 1.0000 */
+
+static uint16_t dxl_cur_kp_code(void)
+{
+    float v = ctrl_kp() * 1000.0f;
+    if(v < 0.0f) { v = 0.0f; }
+    if(v > (float)DXL_CUR_KP_MAX) { v = (float)DXL_CUR_KP_MAX; }
+    return (uint16_t)(v + 0.5f);
+}
+
+static uint16_t dxl_cur_ki_code(void)
+{
+    float v = ctrl_ki() * 10.0f;
+    if(v < 0.0f) { v = 0.0f; }
+    if(v > (float)DXL_CUR_KI_MAX) { v = (float)DXL_CUR_KI_MAX; }
+    return (uint16_t)(v + 0.5f);
+}
+
+static uint16_t dxl_cur_lpf_code(void)
+{
+    float v = ctrl_lpf() * 10000.0f;
+    if(v < (float)DXL_CUR_LPF_MIN) { v = (float)DXL_CUR_LPF_MIN; }
+    if(v > (float)DXL_CUR_LPF_MAX) { v = (float)DXL_CUR_LPF_MAX; }
+    return (uint16_t)(v + 0.5f);
+}
+
 /* ---- 运行参数(第 2 步之后可以写) ---- */
 static volatile uint8_t s_id     = 1u;
 static volatile uint8_t s_baud   = 6u;      /* 6 = 4 Mbps */
@@ -381,8 +419,8 @@ static const uint8_t ct_attr[256] = {
     0x00, 0x00, 0x03, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-    0x01, 0x01, 0x01, 0x01, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x01, 0x01, 0x01, 0x01, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
     0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
@@ -590,6 +628,13 @@ static uint8_t dxl_table_get(uint16_t addr, uint8_t *out)
           case 153u:                       *out = (uint8_t)(ctrl_pos_ilim() * 100.0f + 0.5f); return 1u;
           case 154u:                       *out = (uint8_t)(ctrl_vel_ilim() * 100.0f + 0.5f); return 1u;
           case 155u:                       *out = (uint8_t)(ctrl_cur_ilim() * 100.0f + 0.5f); return 1u;
+          /* 电流环自定义参数：16 位小端，回读的是控制层当前生效值。 */
+          case 156u: { uint16_t v = dxl_cur_kp_code();  *out = (uint8_t)(v & 0xFFu); return 1u; }
+          case 157u: { uint16_t v = dxl_cur_kp_code();  *out = (uint8_t)(v >> 8);   return 1u; }
+          case 158u: { uint16_t v = dxl_cur_ki_code();  *out = (uint8_t)(v & 0xFFu); return 1u; }
+          case 159u: { uint16_t v = dxl_cur_ki_code();  *out = (uint8_t)(v >> 8);   return 1u; }
+          case 160u: { uint16_t v = dxl_cur_lpf_code(); *out = (uint8_t)(v & 0xFFu); return 1u; }
+          case 161u: { uint16_t v = dxl_cur_lpf_code(); *out = (uint8_t)(v >> 8);   return 1u; }
           /* 【诊断】165~166: DriveMode 反转前的原始编码器角度(0..16383, 小端) */
           case 165u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)(g_enc_raw_th14&0xFFu); return 1u; }
           case 166u: { extern volatile uint16_t g_enc_raw_th14; *out=(uint8_t)((g_enc_raw_th14>>8)&0xFFu); return 1u; }
@@ -1427,10 +1472,24 @@ static void dxl_apply_goal_velocity(void)
 }
 
 /* 1 字节控制表值按无符号读取。ct_read_le() 对不足 4 字节会做符号扩展，
- * 149~152 的自定义 RAM 参数范围为 0~255，不能把 >=128 变成负数。 */
+ * 149~155 的自定义 RAM 参数范围为 0~255，不能把 >=128 变成负数。 */
 static uint8_t dxl_ct_u8(uint16_t addr)
 {
     return (uint8_t)(ct_read_le(addr, 1u) & 0xFF);
+}
+
+static uint16_t dxl_ct_u16(uint16_t addr)
+{
+    return (uint16_t)(ct_read_le(addr, 2u) & 0xFFFF);
+}
+
+/* 写回 16 位覆盖值：控制层夹紧后，让 DXL 读回与真实生效值一致。 */
+static void dxl_ct_store_u16(uint16_t addr, uint16_t val)
+{
+    s_ct_ovr[addr]      = (uint8_t)(val & 0xFFu);
+    s_ct_ovr[addr + 1u] = (uint8_t)(val >> 8);
+    ct_mark(addr);
+    ct_mark((uint16_t)(addr + 1u));
 }
 
 /* Drive Mode(10) bit3 = Torque On by Goal Update.
@@ -1485,6 +1544,28 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
         if(addr <= 153u && end > 153u) { ctrl_pos_set_ilim((float)dxl_ct_u8(153u) * 0.01f); }
         if(addr <= 154u && end > 154u) { ctrl_vel_set_ilim((float)dxl_ct_u8(154u) * 0.01f); }
         if(addr <= 155u && end > 155u) { ctrl_cur_set_ilim((float)dxl_ct_u8(155u) * 0.01f); }
+    }
+
+    /* 156~161: 电流环 Kp / Ki / 反馈低通 α（16 位小端，RAM）。
+     * Kp 与 Ki 一起下发，避免只改其中一个时读到另一个的中间/旧值；
+     * 夹紧后回写覆盖层，保证 DXL 读回等于控制层实际值。 */
+    if(addr <= 159u && end > 156u)
+    {
+        uint16_t kp = dxl_ct_u16(DXL_CUR_KP_ADDR);
+        uint16_t ki = dxl_ct_u16(DXL_CUR_KI_ADDR);
+        if(kp > DXL_CUR_KP_MAX) { kp = DXL_CUR_KP_MAX; }
+        if(ki > DXL_CUR_KI_MAX) { ki = DXL_CUR_KI_MAX; }
+        dxl_ct_store_u16(DXL_CUR_KP_ADDR, kp);
+        dxl_ct_store_u16(DXL_CUR_KI_ADDR, ki);
+        ctrl_set_gains((float)kp / 1000.0f, (float)ki / 10.0f);
+    }
+    if(addr <= 161u && end > 160u)
+    {
+        uint16_t lp = dxl_ct_u16(DXL_CUR_LPF_ADDR);
+        if(lp < DXL_CUR_LPF_MIN) { lp = DXL_CUR_LPF_MIN; }
+        if(lp > DXL_CUR_LPF_MAX) { lp = DXL_CUR_LPF_MAX; }
+        dxl_ct_store_u16(DXL_CUR_LPF_ADDR, lp);
+        ctrl_set_lpf((float)lp / 10000.0f);
     }
 
     /* Goal PWM (100, 2 字节, i16): RAM 里的"当前 PWM 上限"。

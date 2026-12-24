@@ -690,12 +690,18 @@ def test_custom_regs(d):
 
     defaults = {148:1, 149:70, 150:3, 151:10, 152:5,
                 153:50, 154:50, 155:100}
+    cur_defaults = {156:2000, 158:6000, 160:400}
     def state():
         return {a: rd(d, a, 1) for a in defaults}
+    def cur_state():
+        return {a: rd(d, a, 2) for a in cur_defaults}
 
     d.write(64, [0]); time.sleep(0.15)
     got = state()
-    check("X", "自定义参数默认值", got == defaults, "读到 %s" % got)
+    got_cur = cur_state()
+    check("X", "自定义参数默认值",
+          got == defaults and got_cur == cur_defaults,
+          "字节=%s 电流环=%s" % (got, got_cur))
 
     test_values = {148:0, 149:80, 150:7, 151:20, 152:6,
                    153:40, 154:60, 155:90}
@@ -703,23 +709,36 @@ def test_custom_regs(d):
     for a, v in test_values.items():
         if wr(d, a, v, 1) != 0:
             bad += 1
+    cur_values = {156:1500, 158:3000, 160:800}
+    for a, v in cur_values.items():
+        if wr(d, a, v, 2) != 0:
+            bad += 1
     got = state()
+    got_cur = cur_state()
     check("X", "自定义参数写入并读回",
-          bad == 0 and got == test_values,
-          "错误=%d 读到=%s" % (bad, got))
+          bad == 0 and got == test_values and got_cur == cur_values,
+          "错误=%d 字节=%s 电流环=%s" % (bad, got, got_cur))
 
     range_err = [wr(d, 148, 2, 1), wr(d, 153, 101, 1),
                  wr(d, 154, 101, 1), wr(d, 155, 101, 1)]
     check("X", "越界值返回 DATA_LIMIT(6)",
           all(e == 6 for e in range_err), "错误码=%s" % range_err)
 
-    reserved = rd(d, 156, 9)
-    check("X", "156–164 保留区读回 0",
-          reserved == 0, "读到 %s" % reserved)
+    # 电流环 16 位参数由控制层夹紧，读回必须与实际生效值一致。
+    wr(d, 156, 20000, 2)
+    wr(d, 158, 40000, 2)
+    wr(d, 160, 50, 2)
+    clamped = cur_state()
+    check("X", "电流环参数越界后夹紧并读回",
+          clamped == {156:10000, 158:30000, 160:100},
+          "读到 %s" % clamped)
 
-    e_old = wr(d, 159, 1, 1)
-    check("X", "旧 OTA 地址 159 不再接受写入", e_old == 4,
-          "err=%s" % e_old)
+    reserved = rd(d, 162, 3)
+    check("X", "162–164 保留区读回 0",
+          reserved == 0, "读到 %s" % reserved)
+    e_res = wr(d, 163, 1, 1)
+    check("X", "162–164 保留区拒绝写入", e_res == 4,
+          "err=%s" % e_res)
     check("X", "OTA 地址 167 读取为 0", rd(d, 167, 1) == 0,
           "读到 %s" % rd(d, 167, 1))
 
@@ -727,8 +746,12 @@ def test_custom_regs(d):
     for a, v in defaults.items():
         if wr(d, a, v, 1) != 0:
             bad += 1
+    for a, v in cur_defaults.items():
+        if wr(d, a, v, 2) != 0:
+            bad += 1
     check("X", "恢复自定义参数默认值",
-          bad == 0 and state() == defaults, "错误=%d" % bad)
+          bad == 0 and state() == defaults and cur_state() == cur_defaults,
+          "错误=%d" % bad)
 
 
 def test_write_transactions(d):

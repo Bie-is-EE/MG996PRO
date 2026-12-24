@@ -305,8 +305,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
           </div>
         </div>
         <p class="custom-note">
-          148–155 是 RAM 参数，写入立即生效，重启后恢复默认；不参与配置落盘。
-          156–164 暂未使用；165–166 为只读原始角度；167 为 OTA 触发，请在“固件升级”页操作。
+          148–161 是 RAM 参数，写入立即生效，重启后恢复默认；不参与配置落盘。
+          156–161 为电流环 Kp/Ki/反馈低通（16 位小端）；162–164 暂未使用；
+          165–166 为只读原始角度；167 为 OTA 触发，请在“固件升级”页操作。
         </p>
       </div>
 
@@ -424,6 +425,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       {addr:153, size:1, name:"PILIM 位置积分限幅", hint:"0–100%", write:true, max:100, unit:"%"},
       {addr:154, size:1, name:"VILIM 速度积分限幅", hint:"0–100%", write:true, max:100, unit:"%"},
       {addr:155, size:1, name:"CILIM 电流积分限幅", hint:"0–100%", write:true, max:100, unit:"%"},
+      {addr:156, size:2, name:"CUR_KP 电流环 Kp", hint:"raw×0.001；默认2000=2.000 duty/mA", write:true, min:0, max:10000, unit:"×0.001"},
+      {addr:158, size:2, name:"CUR_KI 电流环 Ki", hint:"raw×0.1；默认6000=600.0", write:true, min:0, max:30000, unit:"×0.1"},
+      {addr:160, size:2, name:"CUR_LPF 电流反馈低通", hint:"raw×0.0001；默认400=α0.04", write:true, min:100, max:10000, unit:"×0.0001"},
       {addr:165, size:2, name:"编码器原始角度", hint:"DriveMode 反转前，只读"},
       {addr:167, size:1, name:"OTA 触发", hint:"读回为 0；写 1 进入 Bootloader"}
     ];
@@ -561,6 +565,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       const def = CUSTOM_WRITABLE.find(d => d.addr === Number(sel.value));
       if (!def) return;
       $("customUnit").textContent = def.unit || "";
+      $("customValue").min = String(def.min || 0);
       $("customValue").max = String(def.max);
       let value = "";
       if (S.customData && def.addr >= 148 && def.addr + def.size <= 148 + S.customData.length) {
@@ -580,6 +585,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       if (def.addr === 151) return value ? value + " mA" : "不限制";
       if (def.addr === 152) return value + " mA";
       if (def.addr >= 153 && def.addr <= 155) return value + "%";
+      if (def.addr === 156) return "Kp=" + (value / 1000).toFixed(3) + " duty/mA";
+      if (def.addr === 158) return "Ki=" + (value / 10).toFixed(1);
+      if (def.addr === 160) return "α=" + (value / 10000).toFixed(4);
       if (def.addr === 165) return String(value);
       if (def.addr === 167) return "";
       return "";
@@ -877,8 +885,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     let raw;
     try {
       raw = parseNum($("customValue").value);
-      if (raw < 0 || raw > def.max) {
-        throw new Error(def.name + " 取值范围 0.." + def.max);
+      const lo = def.min || 0;
+      if (raw < lo || raw > def.max) {
+        throw new Error(def.name + " 取值范围 " + lo + ".." + def.max);
       }
     } catch(e) {
       notify(e.message, "error");
@@ -892,7 +901,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
         id:d.id,
         baud:d.baud,
         address:def.addr,
-        size:1,
+        size:def.size,
         value:raw
       });
       notify(def.name + " 写入成功", "ok");

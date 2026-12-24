@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""通过 OpenOCD 读取控制层真实变量，验证 149~152 自定义参数的无符号转换。
+"""通过 OpenOCD 读取控制层真实变量，验证 149~152 / 156~161 自定义参数。
 
 DXL 对 149~155 的读回优先返回写入覆盖层，因此只做 READ 无法发现内部被
 符号扩展成负数的问题。本测试写入边界值后，直接读 RAM 中的
 s_pdb / s_hold_ma / s_db_igate / s_db_ighyst，并用 DXL 读回作对照。
+电流环 Kp/Ki/α（156~161）另外直接读取 s_kp / s_ki / s_lp 的 float 值，
+验证缩放、夹紧和 DXL 读回。
 
 需要 WCH-Link + OpenOCD，且当前运行的 Release App 必须与 --elf/--bin 匹配。
-测试期间会关闭 Torque（结束后保持关闭），并在结束时恢复 149~152 原值。
+测试期间会关闭 Torque（结束后保持关闭），并在结束时恢复 149~152 / 156~161 原值。
 
 用法:
   MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
@@ -22,6 +24,7 @@ import zlib
 from pathlib import Path
 
 import serial
+import struct
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -37,6 +40,17 @@ FIELDS = (
     ("PDIH", 152, "s_db_ighyst"),
 )
 BOUNDARIES = (0, 127, 128, 200, 255)
+FLOAT_FIELDS = (
+    ("CUR_KP", 156, "s_kp", 1000.0),
+    ("CUR_KI", 158, "s_ki", 10.0),
+    ("CUR_LPF", 160, "s_lp", 10000.0),
+)
+CUR_CASES = (
+    ("常规值", {156:1500, 158:3000, 160:800}, {156:1500, 158:3000, 160:800}),
+    ("上限值", {156:10000, 158:30000, 160:10000}, {156:10000, 158:30000, 160:10000}),
+    ("越界夹紧", {156:20000, 158:40000, 160:50}, {156:10000, 158:30000, 160:100}),
+    ("零/最小", {156:0, 158:0, 160:100}, {156:0, 158:0, 160:100}),
+)
 
 
 def _first_existing(*candidates):
@@ -143,6 +157,24 @@ def read_ram_halfwords(openocd, target, syms):
     return result
 
 
+def read_ram_floats(openocd, target, syms):
+    names = [f[2] for f in FLOAT_FIELDS]
+    cmds = ["init"] + ["mdw 0x%08x 1" % syms[n] for n in names] + ["exit"]
+    out = run_ocd(openocd, target, cmds)
+    values = {}
+    for line in out.splitlines():
+        m = re.search(r"0x([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s*$", line)
+        if m:
+            values[int(m.group(1), 16)] = int(m.group(2), 16)
+    result = {}
+    for n in names:
+        a = syms[n]
+        if a not in values:
+            raise RuntimeError("OpenOCD 未返回符号 %s 的值" % n)
+        result[n] = struct.unpack("<f", struct.pack("<I", values[a]))[0]
+    return result
+
+
 def dxl_xfer(ser, dxl_id, inst, param, timeout=0.4):
     ser.reset_input_buffer()
     ser.write(ota.dxl_frame(dxl_id, inst, param))
@@ -172,7 +204,7 @@ def read_bytes(ser, dxl_id, addr, n):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="检查 149~152 内部控制层值（OpenOCD）")
+    ap = argparse.ArgumentParser(description="检查 149~152 / 156~161 内部控制层值（OpenOCD）")
     ap.add_argument("--port", default=os.environ.get("MG996PRO_PORT", "/dev/ttyUSB0"))
     ap.add_argument("--id", type=int, default=1)
     ap.add_argument("--baud", type=int, default=4000000)
@@ -207,7 +239,9 @@ def main():
     try:
         nm, openocd, target = resolve_tools(args)
         verify_running_image(openocd, target, bin_path)
-        syms = read_symbols(nm, elf, [f[2] for f in FIELDS])
+        syms = read_symbols(nm, elf,
+                            [f[2] for f in FIELDS] +
+                            [f[2] for f in FLOAT_FIELDS])
     except Exception as e:
         print("准备失败：%s" % e, file=sys.stderr)
         return 2
@@ -220,11 +254,13 @@ def main():
 
     ser = None
     original = None
+    original_cur = None
     try:
         ser = serial.Serial(args.port, args.baud, timeout=0.05)
         time.sleep(0.05)
         write_bytes(ser, args.id, 64, [0])
         original = read_bytes(ser, args.id, 149, 4)
+        original_cur = read_bytes(ser, args.id, 156, 6)
 
         for v in BOUNDARIES:
             for _, addr, _ in FIELDS:
@@ -239,6 +275,24 @@ def main():
                 check("地址 %d %s=%d" % (addr, name, v),
                       got_i == v and got_r == v,
                       "内部=%d(0x%04X) 读回=%d" % (got_i, got_i, got_r))
+
+        for label, raw, expected in CUR_CASES:
+            for _, addr, _, _ in FLOAT_FIELDS:
+                n = 2
+                write_bytes(ser, args.id, addr,
+                            (raw[addr] & 0xFFFF).to_bytes(n, "little"))
+            time.sleep(0.01)
+            readback = read_bytes(ser, args.id, 156, 6)
+            internal = read_ram_floats(openocd, target, syms)
+            for name, addr, sym, scale in FLOAT_FIELDS:
+                got_i = internal[sym]
+                want_i = expected[addr] / scale
+                idx = addr - 156
+                got_r = readback[idx] | (readback[idx + 1] << 8)
+                check("%s 地址%d %s" % (label, addr, name),
+                      abs(got_i - want_i) < 0.001 and got_r == expected[addr],
+                      "内部=%.6f(期望%.6f) 读回=%d(期望%d)" %
+                      (got_i, want_i, got_r, expected[addr]))
     except Exception as e:
         print("测试失败：%s" % e, file=sys.stderr)
         failed += 1
@@ -248,6 +302,9 @@ def main():
                 if original is not None:
                     write_bytes(ser, args.id, 149, original)
                     print("  恢复 149~152 原值: %s" % original)
+                if original_cur is not None:
+                    write_bytes(ser, args.id, 156, original_cur)
+                    print("  恢复 156~161 原值: %s" % original_cur)
             except Exception as e:
                 print("恢复 149~152 失败：%s" % e, file=sys.stderr)
                 failed += 1
