@@ -1433,6 +1433,42 @@ static uint8_t dxl_ct_u8(uint16_t addr)
     return (uint8_t)(ct_read_le(addr, 1u) & 0xFF);
 }
 
+/* Drive Mode(10) bit3 = Torque On by Goal Update.
+ *
+ * XL330 e-Manual:
+ *   [0] Performing a given command only if Torque Enable(64) is '1'
+ *   [1] Performing a given command regardless of Torque Enable(64). If the
+ *       value is '0' and the command is given, Torque Enable(64) switches
+ *       to '1' and performs the command.
+ *
+ * 手册把 Goal PWM(100)、Goal Current(102)、Goal Velocity(104)、
+ * Goal Position(116) 统称为 Goal Value，没有把 bit3 限定为 Goal Position，
+ * 也没有限定只对"当前模式的 Goal"生效。因此任一 Goal Value 写成功都算一次
+ * Goal Update；是否自动使能则统一在本事务的 Goal 应用完成后决定。
+ *
+ * 这个判断同时覆盖 Indirect Data 写转发（apply_goals 会以目标地址调用），
+ * 以及 WRITE / SYNC_WRITE / BULK_WRITE / REG_WRITE+ACTION 的事务提交路径。
+ * 如果正在写 Flash 配置，自动使能沿用原有延后逻辑，避免在擦写期间上扭矩。
+ */
+static uint8_t dxl_goal_value_written(uint16_t addr, uint16_t end)
+{
+    return (uint8_t)(
+        (addr < 102u && end > 100u) ||   /* Goal PWM(100, 2B)     */
+        (addr < 104u && end > 102u) ||   /* Goal Current(102, 2B) */
+        (addr < 108u && end > 104u) ||   /* Goal Velocity(104, 4B)*/
+        (addr < 120u && end > 116u));    /* Goal Position(116, 4B)*/
+}
+
+static void dxl_goal_torque_update(uint16_t addr, uint16_t end)
+{
+    if((s_drive_mode & 0x08u) == 0u) { return; }
+    if(dxl_goal_value_written(addr, end) == 0u) { return; }
+    if(ctrl_enabled()) { return; }
+
+    if(s_cfg_saving != 0u) { s_cfg_torque_pending |= 1u; }
+    else                    { ctrl_set_enable(1u); }
+}
+
 /* 一次 WRITE 处理完之后, 把"动作类"多字节寄存器应用到控制环。 */
 static void dxl_apply_goals(uint16_t addr, uint16_t n)
 {
@@ -1631,15 +1667,11 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
               if(ctrl_pos_prof_vel() > 0.0f) { ctrl_pos_goto(deg); }
               else                           { ctrl_pos_set_ref(deg); }
           }
-          /* Drive Mode bit3 = Torque On by Goal Update:
-           * 置位时, 写 Goal Position 会自动上力矩(不管 Torque Enable 当前值)。
-           * 主机可以先写目标再靠这一位自动上电, 省一次写入。 */
-          if((s_drive_mode & 0x08u) != 0u && !ctrl_enabled())
-          {
-              if(s_cfg_saving != 0u) { s_cfg_torque_pending |= 1u; }
-              else                    { ctrl_set_enable(1u); }
-          }
       }
+
+    /* Drive Mode bit3: 任一本事务写入的 Goal Value 成功生效后，如果当前
+     * 未使能扭矩就自动使能。放在最后确保 Goal 本身已先应用。 */
+    dxl_goal_torque_update(addr, end);
 }
 
 /* ---------------- 事务式写入 ----------------

@@ -55,7 +55,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | Q | Status Return Level(68)=0/1/2 | 0: PING 回；1: PING/READ 回、WRITE 不回；2: 全回 |
 | R | Bus Watchdog(98) | 超时后 Torque 掉电、Goal 写入返回 DATA_RANGE，写 0 清除 |
 | T | 常规可写 EEPROM 项逐项写→读→恢复（ID/Baud/Secondary/Startup/OpMode 由 S/U 单独测；含保护阈值寄存器，不触发保护） | 读回等于写入；不触发保护 |
-| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3、LED、StartupConfig | 各项实际行为符合代码语义 |
+| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能）、LED、StartupConfig | 各项实际行为符合代码语义 |
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
 | X | 自定义 RAM 参数 | 148~155 默认值、写读回、范围校验；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
@@ -77,7 +77,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 7 | ID | B/S | 改为 2 后旧 ID 不应答，再恢复 1 |
 | 8 | Baud Rate | B/S | 3(1 Mbps) 与 6(4 Mbps) 实际切换并恢复 |
 | 9 | Return Delay Time | B/T | 寄存器读写；响应时延未单独计时 |
-| 10 | Drive Mode | B/T/U | bit0: 0/1 相同显示目标 +512 时原始编码器位移方向相反；bit3 自动使能实测 |
+| 10 | Drive Mode | B/T/U | bit0: 0/1 相同显示目标 +512 时原始编码器位移方向相反；bit3 在电流/速度/PWM 模式写 Goal 自动使能实测 |
 | 11 | Operating Mode | B/E/I/J/K/U | 0/1/3/4/5/16 六种模式均测 |
 | 12 | Secondary ID | B/S | 0~252 启用，253~255 关闭；副 ID 不回状态包；副 ID 不能写 EEPROM；主 ID 优先 |
 | 13 | Protocol Type | A/T | 仅 Protocol 2.0；写入值读写通过 |
@@ -94,7 +94,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 60 | Startup Configuration | B/U | 置 1 重启后自动使能；再清 0 |
 | 62 | PWM Slope | B/T/O | 写入/持久化；斜坡对输出的影响未通过控制表观测 |
 | 63 | Shutdown | B/T | 仅寄存器读写；掩码停机动作跳过 |
-| 64 | Torque Enable | B/E/F/Q/R/U | 使能、关闭、写 Goal 自动使能 |
+| 64 | Torque Enable | B/E/F/Q/R/U | 使能、关闭、DriveMode bit3 写 Goal 自动使能 |
 | 65 | LED | B/U | 写 1/0 读回正确 |
 | 68 | Status Return Level | B/Q | 0/1/2 三种语义 |
 | 69 | Registered Instruction | B/L | 登记前 0，REG_WRITE 后 1，ACTION 后 0 |
@@ -107,9 +107,9 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 88/89 | Feedforward 2nd | B/D | 写 10 读回，恢复 0 |
 | 90/91 | Feedforward 1st | B/D | 写 20 读回，恢复 0 |
 | 98 | Bus Watchdog | B/R | 超时停扭矩、写 0 清除 |
-| 100/101 | Goal PWM | B/D/K | 写 300/读回；PWM 模式正负输出 |
-| 102/103 | Goal Current | B/D/J/U | 电流模式给定；模式 5 作电流限幅 |
-| 104–107 | Goal Velocity | B/D/I | 速度模式给定 |
+| 100/101 | Goal PWM | B/D/K/U | 写 300/读回；PWM 模式正负输出；bit3 自动使能 |
+| 102/103 | Goal Current | B/D/J/U | 电流模式给定；模式 5 作电流限幅；bit3 自动使能 |
+| 104–107 | Goal Velocity | B/D/I/U | 速度模式给定；bit3 自动使能 |
 | 108–111 | Profile Acceleration | B/D/U | 写入后轨迹运动 |
 | 112–115 | Profile Velocity | B/D/U | 写入后轨迹运动 |
 | 116–119 | Goal Position | E/L/M/N/U | 位置运动、注册写、同步/批量写、间接映射 |
@@ -127,6 +127,20 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 147 | Backup Ready | F | 可读 |
 | 168–222 | Indirect Address 1..28 | B/N | 官方默认 224..251；目标范围 64~251；28 组逐组写到 LED(65) |
   | 224–251 | Indirect Data 1..28 | B/N | 默认 0；自映射时可作普通 RAM；通过各 Indirect Data 写/读 LED |
+
+### U9 Drive Mode bit3：各模式 Goal 自动使能
+
+XL330 e-Manual 的 Drive Mode(10) bit3 描述为“收到给定命令时，若 Torque Enable=0
+则切换为 1 并执行命令”，没有把范围限定成 Goal Position；手册在 Bus Watchdog
+章节也把 Goal PWM(100)、Goal Current(102)、Goal Velocity(104)、Goal Position(116)
+统称为 Goal Value。`ct_test.py` 的 U9 覆盖：
+
+- 电流模式(0)：DriveMode bit3=0 写 Goal Current(102) 不使能；bit3=1 自动使能；
+- 速度模式(1)：写 Goal Velocity(104) 同上；
+- PWM 模式(16)：写 Goal PWM(100) 同上；
+- 位置模式(3)：U5 已有的 Goal Position(116) 自动使能检查保留；
+- 每次切换模式/bit3 后等待配置落盘，排除 Flash 保存期间自动使能被延后导致的误判；
+- U9 结束恢复到位置模式、DriveMode=0、Torque=0。
 
 ### W 配置追加日志测试
 
@@ -198,7 +212,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
 
 ## 6. 已知未实现/本轮未自动测试的项
 
-1. **Drive Mode** 只实现 bit0（方向）和 bit3（写 Goal 自动使能）；其余位仅保存。bit0 的 0/1 方向相反已用原始编码器自动验证，但绝对 CW/CCW 仍需机械基准或人工观察。
+1. **Drive Mode** 只实现 bit0（方向）和 bit3（写任意 Goal Value 自动使能）；其余位仅保存。bit0 的 0/1 方向相反已用原始编码器自动验证，但绝对 CW/CCW 仍需机械基准或人工观察。
 2. **PWM Slope** 斜坡对实际输出的影响无法通过控制表读数直接观测；只验证寄存器读写和持久化。
 3. **Return Delay Time** 只验证寄存器读写；响应时延未单独统计。
 4. **Protocol Type** 仅支持 2.0；写入寄存器值可读回，但协议栈不切换。

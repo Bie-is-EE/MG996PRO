@@ -120,7 +120,7 @@
 
 ### 第 4 步：轨迹寄存器 + Moving 状态（已完成）
 - Profile Velocity(112) / Profile Acceleration(108)
-- Drive Mode(10) bit3（Torque On by Goal Update：写 Goal Position 自动使能）
+- Drive Mode(10) bit3（Torque On by Goal Update：写 Goal PWM/Current/Velocity/Position 自动使能）
 - Moving(122) / Moving Status(123)
 - Position Trajectory(140) / Velocity Trajectory(136)
 - **验证**：Wizard 改 Profile Vel/Acc，观察运动形状变化；Moving 位在运动中为 1
@@ -180,7 +180,7 @@
 ## 当前限制
 
 - 仅支持 Protocol 2.0，不实现 Protocol 1.0
-- Drive Mode 只实现 bit0（方向反转）和 bit3（写 Goal 自动使能）；其余位仅保存
+- Drive Mode 只实现 bit0（方向反转）和 bit3（写任意 Goal Value 自动使能）；其余位仅保存
 - Startup Configuration(60) 的 2/3 模式简化按 1 处理
 - Moving Status(123) 为简化实现
 - 自动回归测试中保护动作类为 SKIP，尚未完成硬件在环验证

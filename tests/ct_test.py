@@ -541,6 +541,45 @@ def test_drive_direction(d):
     if p is not None:
         wr(d, 116, p, 4, signed=True)
 
+def test_goal_update_modes(d):
+    """XL330 Drive Mode bit3 在电流/速度/PWM模式的 Goal 更新自动使能。"""
+    print("\n=== U9 Drive Mode bit3: 电流/速度/PWM Goal 自动使能 ===")
+    cases = (
+        (0, 102, 2, "GoalCurrent", "电流模式"),
+        (1, 104, 4, "GoalVelocity", "速度模式"),
+        (16, 100, 2, "GoalPWM", "PWM 模式"),
+    )
+    for mode, addr, n, goal_name, mode_name in cases:
+        d.write(64, [0]); time.sleep(0.1)
+        wr(d, 10, 0, 1)
+        d.write(11, [mode]); time.sleep(0.7)   # 等模式变更保存完成，排除落盘延后
+        d.write(64, [0]); time.sleep(0.1)
+
+        # bit3=0：写目标不能自动使能。
+        wr(d, addr, 0, n)
+        time.sleep(0.15)
+        neg = rd(d, 64, 1)
+        check("U", "%s bit3=0: 写 %s 不自动使能" % (mode_name, goal_name),
+              neg == 0, "读到 %s" % neg)
+
+        # bit3=1：写当前模式的 Goal 应自动 Torque Enable=1。
+        wr(d, 10, 8, 1)
+        time.sleep(0.7)
+        d.write(64, [0]); time.sleep(0.1)
+        wr(d, addr, 0, n)
+        time.sleep(0.15)
+        pos = rd(d, 64, 1)
+        check("U", "%s DriveMode bit3: 写 %s 自动使能" % (mode_name, goal_name),
+              pos == 1, "读到 %s" % pos)
+
+        d.write(64, [0]); time.sleep(0.1)
+        wr(d, 10, 0, 1)
+        time.sleep(0.7)
+
+    # 恢复默认位置模式/方向/扭矩
+    d.write(64, [0]); time.sleep(0.1)
+    d.write(11, [3]); time.sleep(0.2)
+
 def test_drive_led_startup(d):
     print("\n=== U5 Drive Mode / LED / Startup Configuration ===")
     d.write(64, [0]); time.sleep(0.1)
@@ -1488,6 +1527,7 @@ def main():
     test_velocity_mode_clamp(d)
     test_modes45(d)
     test_drive_led_startup(d)
+    test_goal_update_modes(d)
     test_drive_direction(d)
     test_flash_log(d)
     test_identity(d)

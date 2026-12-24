@@ -63,7 +63,7 @@
 3. 选回 Release `.bin`。
 4. 当前固件版本 2，点击“开始升级”。
 5. 观察日志：DXL 触发、1 Mbps Bootloader、`proto=2`、`ver=0x0104`、
-   擦除、149 页发送、校验、重启。
+   擦除、150 页发送、校验、重启。
 6. 升级成功后页面自动重读设备，Firmware Version 应为 2（来自 DXL 寄存器 6）。
 7. 将 `firmware/fw_version.h` 改为 3 并重新编译；页面仍不显示镜像版本，
    升级完成后设备寄存器 6 应为 3（验证版本来自固件编译常量）。
@@ -85,5 +85,5 @@ export MG996PRO_PORT=/dev/serial/by-id/...
 python3 tests/ct_test.py
 ```
 
-测试要求 **333 PASS / 0 FAIL / 6 SKIP**；组 A 的 Firmware Version 检查应与
+测试要求 **339 PASS / 0 FAIL / 6 SKIP**；组 A 的 Firmware Version 检查应与
 `firmware/fw_version.h` 的编译常量一致，广播 PING 里的固件字节也应一致。
