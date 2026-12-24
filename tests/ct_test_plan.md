@@ -58,8 +58,9 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3、LED、StartupConfig | 各项实际行为符合代码语义 |
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
-  | X | 自定义 RAM 参数 | 148~155 默认值、写读回、范围校验；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
+| X | 自定义 RAM 参数 | 148~155 默认值、写读回、范围校验；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
 | Y | 多字节写入事务 / OTA 边界 | WRITE/SYNC/BULK/ACTION/间接写入失败不留半值；跨 167 但整帧失败的写不触发 OTA |
+| Y3 | 上电电压保护不误报 | 6.0~7.0V 供电、上限 7.0V，REBOOT 后无扭矩也不应出现 VOLT(bit0) |
   | Z | 最终清理 | FACTORY_RESET 自动重启后 ID/模式/扭矩/默认值正确 |
 | V | 保护动作类 | **本轮跳过**（见第 5 节） |
 
@@ -161,6 +162,20 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
 - 脚本先校验运行镜像的 App 描述页 size/CRC 与 Release ELF/bin 一致；
 - 测试关闭 Torque 并保持关闭，结束后恢复 149~152 原值。
 - 本机实测：20 PASS / 0 FAIL（0/127/128/200/255 × 4 个寄存器）。
+
+### Y3 上电电压保护不误报（需实际母线在 6.0~7.0V）
+
+`ct_test.py` 在最终清理前增加此回归，验证母线电压滤波初值不会在
+第一次真实 ADC 采样前触发过压锁存：
+
+- 确认 `StartupConfig(60)=0`，Torque=0；
+- 当前 `Present Input Voltage(144)` 必须在 6.0~7.0V，否则 SKIP；
+- 写 `Max Voltage Limit(32)=70`、`Min Voltage Limit(34)=60`，临时确保
+  `Shutdown(63)` 的 bit0 打开，等待配置落盘；
+- 发送 `REBOOT(0x08)`，等待 Bootloader 窗口和 App 启动；保持 Torque=0；
+- 读 `Hardware Error Status(70)`：bit0 必须为 0，且 Present Input Voltage
+  仍在 6.0~7.0V；
+- 结束后恢复原限值和 Shutdown 掩码。
 
 ## 5. 本轮跳过的保护动作测试
 

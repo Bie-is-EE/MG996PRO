@@ -48,7 +48,8 @@ volatile uint32_t g_cmd_bad = 0;       /* 无法识别的命令/超长被丢弃�
  * 只有相位恰好对上才能命中 200 的倍数, 实测参数帧只有 0.3Hz(期望 100Hz)。
  * 改成 (uint32_t)(ms - last) >= N 与相位无关。 */
 static __attribute__((unused)) uint32_t s_t_heart  = 0;   /* 心跳灯     */
-static uint32_t s_t_temp   = 0;   /* 温度/母线  */
+static uint32_t s_t_temp   = 0;   /* 温度       */
+static uint32_t s_t_vbus   = 0;   /* 母线电压   */
 static __attribute__((unused)) uint32_t s_t_ramp   = 0;   /* 自动斜坡   */
 static __attribute__((unused)) uint32_t s_t_echo   = 0;   /* 总线回环   */
 static uint32_t s_t_vframe = 0;   /* 速度帧     */
@@ -80,6 +81,13 @@ static void iwdg_init(void)
 static inline void iwdg_feed(void)
 {
     IWDG_ReloadCounter();
+}
+
+/* 母线电压: PA1/ADC2_IN1，分压 10k/4.7k -> 分压比 0.3197。 */
+static int32_t read_vbus_mv(void)
+{
+    uint32_t vraw = sens_adc2_read_avg(ADC_Channel_1, 4);
+    return (int32_t)((float)vraw * 3300.0f / 4095.0f * 14.7f / 4.7f);
 }
 
 /* ---- 性能探针: TIM4 自由计数 @1MHz ---- */
@@ -380,6 +388,12 @@ int main(void)
     sens_temp_init();
     sens_cur_init();
     ctrl_init();
+
+    /* 在 motor_init() 启动电流环保护之前，先用真实 ADC 采样初始化
+     * 母线电压滤波。否则保护会把静态初值 8.0V 当成真实输入，用户把
+     * Max Voltage Limit 设成 7.0V 时上电就会误报过压并锁存。 */
+    ctrl_set_vbus(read_vbus_mv());
+
     prof_init();
 
     /* 电流环现由 TIM3 更新中断驱动; 此处保留占位 */
@@ -688,19 +702,20 @@ int main(void)
         }
 #endif
 
-        if((uint32_t)(ms - s_t_temp) >= 2000u)   /* 温度/母线 10Hz */
+        if((uint32_t)(ms - s_t_vbus) >= 200u)    /* 母线电压 100Hz */
+        {
+            s_t_vbus = ms;
+            ctrl_set_vbus(read_vbus_mv());
+        }
+
+        if((uint32_t)(ms - s_t_temp) >= 2000u)   /* 温度 10Hz */
         {
             s_t_temp = ms;
-            uint32_t vraw;
 
             temp_raw = sens_temp_raw_avg(4);
             temp_x10 = (int16_t)(sens_temp_celsius(temp_raw) * 10.0f);
             g_temp_x10 = temp_x10;                 /* 供过温保护使用 */
 
-            /* 母线电压: PA1, 分压 10k/4.7k -> 分压比 0.3197 */
-            vraw = sens_adc2_read_avg(ADC_Channel_1, 4);
-            ctrl_set_vbus((int32_t)((float)vraw * 3300.0f / 4095.0f
-                                    * 14.7f / 4.7f));
             if(streaming)
             {
                 stream_send_vbus((uint32_t)ctrl_vbus_mv(),

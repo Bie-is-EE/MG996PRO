@@ -18,7 +18,7 @@ export MG996PRO_PORT=/dev/serial/by-id/...
 python3 tests/ct_test.py
 ```
 
-要求 328 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
+要求 333 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
 说明：`Firmware Version(6)` 直接来自 `firmware/fw_version.h` 的编译常量；
@@ -123,7 +123,7 @@ python3 scripts/ota.py \
 - 反汇编确认 Bootloader 跳到 0x2100 前调用 `USART_DeInit`/`DMA_DeInit`/`TIM_DeInit`
   并清 NVIC；App `main` 开头包含同一组复位调用。
 
-本机实测：全量回归 328 PASS；Bootloader/App 反汇编路径确认包含上述清理。
+本机实测：全量回归 333 PASS；Bootloader/App 反汇编路径确认包含上述清理。
 
 ## 中断/掉电恢复
 

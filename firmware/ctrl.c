@@ -77,11 +77,26 @@ static volatile int16_t  s_err_ma  = 0;      /* 最近误差 */
 
 static volatile float s_vm_lp = (float)V_NOM_MV;   /* 母线电压低通状态(mV) */
 static volatile float s_kff   = 1.0f;              /* 前馈系数 */
+static volatile uint8_t s_vbus_valid = 0u;         /* 1 = 已拿到至少一次真实 ADC 采样 */
 
 void ctrl_set_vbus(int32_t mv)
 {
     if(mv < 3000 || mv > 15000) { mv = V_NOM_MV; }      /* 失效保护 */
-    s_vm_lp += ((float)mv - s_vm_lp) * 0.10f;           /* 100Hz 采样, fc≈1.7Hz */
+
+    /* 【重要】第一次必须直接用实测值初始化。
+     * s_vm_lp 的静态初值是 V_NOM_MV(8.0V)。如果上电保护先看到这个
+     * 假值，而用户把 Max Voltage Limit 设成 7.0V，就会在第一次真实
+     * ADC 采样前把 8.0V 误判成过压并锁存，之后电压回到 6.4V 仍显示
+     * VOLT 错误。这里首次直接置位，后续再低通。 */
+    if(s_vbus_valid == 0u)
+    {
+        s_vm_lp = (float)mv;
+        s_vbus_valid = 1u;
+    }
+    else
+    {
+        s_vm_lp += ((float)mv - s_vm_lp) * 0.10f;       /* 100Hz 采样, fc≈1.7Hz */
+    }
     s_kff = (float)V_NOM_MV / s_vm_lp;
     if(s_kff < 0.5f) { s_kff = 0.5f; }
     if(s_kff > 2.0f) { s_kff = 2.0f; }
@@ -239,6 +254,12 @@ static inline int16_t adc_to_ma(uint16_t adc)
 void ctrl_init(void)
 {
     traj_init();
+
+    /* 重新启动时先让电压保护等待第一次真实采样；main() 会在
+     * motor_init() 之前用实测母线电压调用 ctrl_set_vbus() 完成初始化。 */
+    s_vm_lp     = (float)V_NOM_MV;
+    s_kff       = 1.0f;
+    s_vbus_valid = 0u;
 
     s_mode    = CTRL_MODE_DUTY;
     s_enabled = 0;
@@ -460,16 +481,22 @@ static void protect_step(int16_t fb)
      * 这就是 Shutdown 的作用: 掩码里没打开的位只报警, 不停机。 */
     {
         uint8_t e = 0u;
-        int32_t v10 = ctrl_vbus_mv() / 100;
 
         /* ---- bit0 输入电压: 过压/欠压, 持续 50ms 才算 ---- */
+        if(s_vbus_valid != 0u)
         {
             uint8_t bad = 0u;
+            int32_t v10 = ctrl_vbus_mv() / 100;
             if(s_vmax_10 > 0 && v10 > s_vmax_10) { bad = 1u; }
             if(s_vmin_10 > 0 && v10 < s_vmin_10) { bad = 1u; }
             if(bad) { if(s_db_volt < DB_VOLT_TICKS) { s_db_volt++; } }
             else    { s_db_volt = 0u; }
             if(s_db_volt >= DB_VOLT_TICKS) { e |= ERR_VOLTAGE; }
+        }
+        else
+        {
+            /* 还没有有效采样，不参与过压/欠压判断。 */
+            s_db_volt = 0u;
         }
 
         /* ---- bit2 过温: 持续 200ms 才算 ---- */

@@ -900,6 +900,67 @@ def final_cleanup(d):
     check("Z", "最终清理后 TempLimit=70", rd(d, 31, 1) == 70, "读到 %s" % rd(d, 31, 1))
     check("Z", "最终清理后 PosP=800", rd(d, 84, 2) == 800, "读到 %s" % rd(d, 84, 2))
 
+def test_voltage_startup(d):
+    """上电时不能把滤波初值 8.0V 当成真实电压误报过压。
+
+    仅当现场母线在 6.0~7.0V（与用户实际使用范围一致）时执行：
+    先写 MaxVoltageLimit=7.0V、MinVoltageLimit=6.0V，再 REBOOT，
+    在不使能扭矩的情况下确认 Hardware Error bit0 没有重新置位。
+    """
+    print("\n=== Y3 上电电压保护不误报 ===")
+    d.write(64, [0]); time.sleep(0.15)
+
+    startup = rd(d, 60, 1)
+    if startup != 0:
+        skip("Y3", "上电电压保护不误报",
+             "StartupConfig=%s，上电会自动使能扭矩，跳过" % startup)
+        return
+
+    v_now = rd(d, 144, 2)
+    if v_now is None:
+        check("Y3", "启动测试前可读母线电压", False, "读电压失败")
+        return
+    if not (60 <= v_now <= 70):
+        skip("Y3", "上电电压保护不误报",
+             "当前母线 %.1fV 不在 6.0~7.0V，跳过" % (v_now / 10.0))
+        return
+
+    max0 = rd(d, 32, 2)
+    min0 = rd(d, 34, 2)
+    sh0  = rd(d, 63, 1)
+    if max0 is None or min0 is None or sh0 is None:
+        check("Y3", "启动测试前可读限值/Shutdown", False,
+              "max=%s min=%s shutdown=%s" % (max0, min0, sh0))
+        return
+
+    check("Y3", "写入 MaxVoltageLimit=70", wr(d, 32, 70, 2) == 0, "")
+    check("Y3", "写入 MinVoltageLimit=60", wr(d, 34, 60, 2) == 0, "")
+    if (sh0 & 1) == 0:
+        d.write(63, [sh0 | 1])
+    time.sleep(0.7)                    # 等配置落盘，REBOOT 才会重新加载
+
+    p, _ = d.xfer(frame(d.id, 0x08), 0.3)     # REBOOT
+    check("Y3", "REBOOT 有应答", p is not None and p[8] == 0,
+          "err=%s" % (p[8] if p else "无应答"))
+    time.sleep(2.5)                    # Bootloader 救援窗口 500ms + App 启动
+
+    if not d.ping():
+        check("Y3", "REBOOT 后设备在线", False, "PING 无应答")
+    else:
+        hw = rd(d, 70, 1)
+        vv = rd(d, 144, 2)
+        check("Y3", "上电后无输入电压错误 bit0",
+              hw is not None and (hw & 1) == 0,
+              "HWErr=%s Volt=%s" % (hw, vv))
+        check("Y3", "上电后电压读数在测试范围内",
+              vv is not None and 60 <= vv <= 70, "Volt=%s" % vv)
+
+    # 恢复测试前的限值/Shutdown；最终清理还会 FACTORY_RESET。
+    wr(d, 32, max0, 2)
+    wr(d, 34, min0, 2)
+    d.write(63, [sh0])
+    time.sleep(0.7)
+
 def test_factory_reset_options(d):
     print("\n=== P2 FACTORY_RESET 0x01/0x02/广播保护 ===")
     d.write(64, [0]); time.sleep(0.15)
@@ -1432,6 +1493,7 @@ def main():
     test_identity(d)
     test_custom_regs(d)
     test_write_transactions(d)
+    test_voltage_startup(d)
     final_cleanup(d)
 
     print("\n=== 保护动作类测试(本轮按要求跳过) ===")
