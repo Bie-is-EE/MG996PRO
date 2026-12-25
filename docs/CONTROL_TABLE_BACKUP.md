@@ -113,6 +113,23 @@ RAM 恢复在模式初始化、默认增益/Profile 复位之后、上电扭矩�
 `Backup Ready(147)` 仍为 1。复位后的 `Startup Configuration` 为 0，所以不会自动
 恢复 RAM；需要时可通过 `Restore EEPROM` 指令取回备份设置，或重新设置 bit1。
 
+FACTORY_RESET 的三种参数：
+
+| 参数 | EEPROM 复位范围 |
+|---:|---|
+| `0xFF` | 全部 EEPROM，包括 ID 和 Baud Rate |
+| `0x01` | 除 ID 外全部 EEPROM（Baud Rate 也复位） |
+| `0x02` | 除 ID 和 Baud Rate 外全部 EEPROM |
+
+注意：Dynamixel Wizard 2.0 的 `Factory Reset` 按钮按官方协议发送 `0x02`
+（**保留 ID 和 Baud Rate**），因此按钮执行后这两项仍保持当前值，其他 EEPROM 项恢复默认；
+这不是固件没有执行复位。需要使用完整复位（包括 ID/Baud Rate）时，应发送
+`FACTORY_RESET 0xFF`。本工程的默认 ID 为 1、Baud Rate 为 4 Mbps；XL330 官方
+出厂的 57600 bps 不是本工程默认值。
+
+该行为与 [Dynamixel Wizard 2.0 手册](https://docs.robotis.com/docs/software/dynamixel/dynamixel_wizard2/)
+中“Factory Reset ... (ID and Baudrate will not be reset)”的说明一致。
+
 ## 与自定义 RAM 参数的关系
 
 148~161 平时仍是 RAM-only，写入立即生效、重启恢复默认，不进入配置日志。它们的
