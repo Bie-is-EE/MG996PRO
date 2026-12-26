@@ -606,6 +606,95 @@ def test_goal_update_modes(d):
     wr(d, 10, 0, 1)
     d.write(11, [3]); time.sleep(0.2)
 
+def test_goal_limit_guards(d):
+    """U10: Goal PWM/Current 不得绕过 PWM Limit/Current Limit。"""
+    print("\n=== U10 Goal PWM/Current 严格 Limit 校验 ===")
+    d.write(64, [0]); time.sleep(0.1)
+    d.write(11, [3]); time.sleep(0.7)
+    wr(d, 10, 0, 1); time.sleep(0.7)
+    d.write(60, [0]); time.sleep(0.7)         # 禁止上电自动使能/恢复 RAM
+
+    check("U", "U10 准备 CurrentLimit=2200",
+          wr(d, 38, 2200, 2) == 0, "")
+    time.sleep(0.7)
+    check("U", "U10 准备 PWMLimit=300",
+          wr(d, 36, 300, 2) == 0 and rd(d, 36, 2) == 300,
+          "读到 %s" % rd(d, 36, 2))
+    time.sleep(0.7)
+
+    d.write(11, [16]); time.sleep(0.7)       # 切模式会把 Goal 复位到当前 Limit
+    d.write(64, [0]); time.sleep(0.1)
+    check("U", "U10 PWM 模式 GoalPWM 初始化=300",
+          rd(d, 100, 2) == 300, "读到 %s" % rd(d, 100, 2))
+
+    # 超出 PWM Limit 的单寄存器写入必须返回 DATA_LIMIT(6)，且不改变原值。
+    e = wr(d, 100, 301, 2)
+    check("U", "U10 GoalPWM=301 > PWMLimit=300 返回 DATA_LIMIT",
+          e == 6, "err=%s" % e)
+    check("U", "U10 超限 GoalPWM 写入后保持 300",
+          rd(d, 100, 2) == 300, "读到 %s" % rd(d, 100, 2))
+
+    # 同一事务里 PWM 超限、GoalCurrent 合法：整帧必须回滚。
+    gp_before = rd(d, 100, 2)
+    gc_before = rd(d, 102, 2)
+    e = d.write(100, [0x2D, 0x01, 0x58, 0x02])   # 301 / 600
+    check("U", "U10 多字节事务含超限 GoalPWM 返回 DATA_LIMIT",
+          e == 6, "err=%s" % e)
+    check("U", "U10 失败事务不改变 GoalPWM",
+          rd(d, 100, 2) == gp_before,
+          "原=%s 现=%s" % (gp_before, rd(d, 100, 2)))
+    check("U", "U10 失败事务不改变 GoalCurrent",
+          rd(d, 102, 2) == gc_before,
+          "原=%s 现=%s" % (gc_before, rd(d, 102, 2)))
+
+    # Limit 降低后，已有 Goal 寄存器保留原值，但实际输出必须立即收窄。
+    check("U", "U10 恢复 PWMLimit=885", wr(d, 36, 885, 2) == 0, "")
+    time.sleep(0.7)
+    check("U", "U10 885 限值下 GoalPWM=800 可写",
+          wr(d, 100, 800, 2) == 0 and rd(d, 100, 2) == 800,
+          "读到 %s" % rd(d, 100, 2))
+    check("U", "U10 降低 PWMLimit 到 300", wr(d, 36, 300, 2) == 0, "")
+    time.sleep(0.7)
+    check("U", "U10 降 Limit 后 GoalPWM 原值保留",
+          rd(d, 100, 2) == 800, "读到 %s" % rd(d, 100, 2))
+    d.write(64, [1]); time.sleep(0.25)
+    pp = rd(d, 124, 2, signed=True)
+    check("U", "U10 降 PWMLimit 后 PresentPWM 被限制到约 300",
+          pp is not None and 250 <= pp <= 320, "PresentPWM=%s" % pp)
+    d.write(64, [0]); time.sleep(0.1)
+    e = wr(d, 100, 801, 2)
+    check("U", "U10 降 Limit 后写 GoalPWM=801 返回 DATA_LIMIT",
+          e == 6 and rd(d, 100, 2) == 800,
+          "err=%s 读到=%s" % (e, rd(d, 100, 2)))
+
+    # Goal Current 的严格写入上限。
+    wr(d, 36, 885, 2); time.sleep(0.7)
+    d.write(11, [3]); time.sleep(0.7)
+    d.write(64, [0]); time.sleep(0.1)
+    check("U", "U10 准备 CurrentLimit=500",
+          wr(d, 38, 500, 2) == 0 and rd(d, 38, 2) == 500,
+          "读到 %s" % rd(d, 38, 2))
+    time.sleep(0.7)
+    gc_before = rd(d, 102, 2)
+    e = wr(d, 102, 600, 2)
+    check("U", "U10 GoalCurrent=600 > CurrentLimit=500 返回 DATA_LIMIT",
+          e == 6, "err=%s" % e)
+    check("U", "U10 超限 GoalCurrent 写入后保持原值",
+          rd(d, 102, 2) == gc_before,
+          "原=%s 现=%s" % (gc_before, rd(d, 102, 2)))
+    check("U", "U10 CurrentLimit 内 GoalCurrent=500 可写",
+          wr(d, 102, 500, 2) == 0 and rd(d, 102, 2) == 500,
+          "读到 %s" % rd(d, 102, 2))
+    e = wr(d, 102, 501, 2)
+    check("U", "U10 GoalCurrent=501 返回 DATA_LIMIT",
+          e == 6 and rd(d, 102, 2) == 500,
+          "err=%s 读到=%s" % (e, rd(d, 102, 2)))
+
+    wr(d, 38, 2200, 2); time.sleep(0.7)
+    d.write(11, [3]); time.sleep(0.7)
+    d.write(64, [0]); time.sleep(0.1)
+    wr(d, 10, 0, 1); time.sleep(0.2)
+
 def test_drive_led_startup(d):
     print("\n=== U5 Drive Mode / LED / Startup Configuration ===")
     d.write(64, [0]); time.sleep(0.1)
@@ -1704,6 +1793,7 @@ def main():
     test_modes45(d)
     test_drive_led_startup(d)
     test_goal_update_modes(d)
+    test_goal_limit_guards(d)
     test_drive_direction(d)
     test_flash_log(d)
     test_identity(d)

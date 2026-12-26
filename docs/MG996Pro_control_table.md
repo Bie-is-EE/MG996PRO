@@ -150,7 +150,7 @@ XL330-M288 的控制表进行调试。
 
 | 项目 | XL330-M288 | MG996Pro 当前实现 |
 |---|---|---|
-| `Current Limit(38)` | 用于 Torque Control 和 Current-based Position Control 的电流限值 | 在速度/位置模式中作为电流上限；模式 5 使用 Goal Current(102) 作为该上限 |
+| `Current Limit(38)` | 用于 Torque Control 和 Current-based Position Control 的电流限值 | Torque 模式(0)的 Goal Current 不超过 Current Limit；Current-based Position(5)的电流上限为 `min(abs(Goal Current), Current Limit)`；速度/位置/PWM 模式继续作为电流上限 |
 | `Velocity Limit(44)` | 速度模式 `Goal Velocity(104)` 的上限 | 除速度模式限幅外，还换算为位置环输出速度上限 |
 | 增益寄存器 `76/78/80/82/84/88/90` | 各寄存器使用的内部标度不同 | 统一按 `raw / 100` 映射到内部控制增益；相同数值不代表与 XL330 有相同响应 |
 | 模式切换 | Goal PWM/Current 回到 Limit，Profile Velocity/Acceleration 清零，增益按模式复位，Goal Velocity 不复位 | 保留相同的复位结构；但增益统一复位为 MG996Pro 的默认值，Goal Velocity 不复位 |
@@ -218,6 +218,10 @@ XL330-M288 的控制表进行调试。
 
 - 先收集本帧涉及的全部地址、权限、ROM Lock、取值范围和 Indirect Data 解析目标；
 - 整帧全部通过后才按原顺序提交，任一字节失败则整帧不生效，不留下半写的多字节值；
+- 提交前还会按整帧最终值校验 `Goal PWM(100)` 不超过 `PWM Limit(36)`、
+  `Goal Current(102)` 不超过 `Current Limit(38)`；超限返回 `Data Limit(6)`，
+  整帧不生效。只降低 Limit 而不写 Goal 时仍允许，提交后立即按新 Limit 收紧
+  实际输出（寄存器读回保留原值）；
 - `Indirect Data(224~251)` 的目标也在提交前解析，同一帧内修改 Indirect Address 会生效；
 - OTA 触发（`167=1`）不是逐字节副作用，只有整帧写入成功且确实写到 167 时才执行。
 

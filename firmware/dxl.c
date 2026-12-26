@@ -1561,6 +1561,62 @@ static void dxl_apply_goal_velocity(void)
     ctrl_vel_set_ref((float)v * 0.229f);
 }
 
+/* PWM Limit(36) / Current Limit(38) 的有效上限（含硬件满量程兜底）。 */
+static int32_t dxl_pwm_limit_code(void)
+{
+    int32_t v = ct_read_le(36u, 2u);
+    if(v < 0)   { v = 0; }
+    if(v > 885) { v = 885; }
+    return v;
+}
+
+static int32_t dxl_current_limit_code(void)
+{
+    int32_t v = ct_read_le(38u, 2u);
+    if(v < 0)    { v = 0; }
+    if(v > 2500) { v = 2500; }
+    return v;
+}
+
+/* 取当前生效 Goal 值，并限制到对应 Limit 内。
+ * 严格写入校验会阻止新写超过 Limit 的 Goal；这里仍保留钳位，
+ * 用于处理“先写 Goal、后降低 Limit”时既有 Goal 需要立即收窄的场景。 */
+static int32_t dxl_goal_pwm_effective(void)
+{
+    int32_t v   = (int16_t)ct_read_le(100u, 2u);
+    int32_t lim = dxl_pwm_limit_code();
+    if(v >  lim) { v =  lim; }
+    if(v < -lim) { v = -lim; }
+    return v;
+}
+
+static int32_t dxl_goal_current_effective(void)
+{
+    int32_t v   = (int16_t)ct_read_le(102u, 2u);
+    int32_t lim = dxl_current_limit_code();
+    if(v >  lim) { v =  lim; }
+    if(v < -lim) { v = -lim; }
+    return v;
+}
+
+static void dxl_apply_goal_pwm_effective(void)
+{
+    int32_t v   = dxl_goal_pwm_effective();
+    int32_t mag = (v < 0) ? -v : v;
+
+    ctrl_set_limit((uint16_t)((mag * 1000) / 885));
+    ctrl_set_duty((int16_t)((v * 1000) / 885));
+}
+
+static void dxl_apply_goal_current_effective(void)
+{
+    int32_t v   = dxl_goal_current_effective();
+    int32_t mag = (v < 0) ? -v : v;
+
+    if(s_op_mode == 0u)      { ctrl_set_ref_ma((int16_t)v); }
+    else if(s_op_mode == 5u) { ctrl_vel_set_imax((uint16_t)mag); }
+}
+
 /* 1 字节控制表值按无符号读取。ct_read_le() 对不足 4 字节会做符号扩展，
  * 149~155 的自定义 RAM 参数范围为 0~255，不能把 >=128 变成负数。 */
 static uint8_t dxl_ct_u8(uint16_t addr)
@@ -1658,41 +1714,22 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
         ctrl_set_lpf((float)lp / 10000.0f);
     }
 
-    /* Goal PWM (100, 2 字节, i16): RAM 里的"当前 PWM 上限"。
-     * 单位换算: XL330 用 885 = 100%, 我们内部用 1000 permil = 100%
-     *   s_limit = |GoalPWM| * 1000 / 885   (钳到 0~1000)
-     * 它才是电流环真正的占空比上限; PWM Limit(36) 只是它的复位源。 */
+    /* Goal PWM (100, 2 字节, i16): 当前 PWM 输出上限。
+     * 有效值受 PWM Limit(36) 限制，同时以 885=100% 换算到内部 permil。
+     * Limit 降低时即使 Goal 寄存器保留原值，也必须按新 Limits 生效。 */
     if(addr <= 100u && end >= 102u)
     {
-        /* 【必须按有符号解析并保留符号】
-         * ct_read_le 返回无符号, -300 存成 0xFED4 会变成 65236;
-         * 而原来还有一句 if(v<0) v=-v; 直接取了绝对值 ——
-         * 结果 Goal PWM 只能单向, 写 -300 读回 +299。 */
-        int32_t v   = (int16_t)ct_read_le(100u, 2u);   /* 符号扩展 */
-        int32_t mag;
-        if(v >  885) { v =  885; }
-        if(v < -885) { v = -885; }
-        mag = (v < 0) ? -v : v;
-        ctrl_set_limit((uint16_t)((mag * 1000) / 885));      /* 电流环限幅用幅值 */
-        ctrl_set_duty((int16_t)((v * 1000) / 885));          /* PWM 模式: 保留符号 */
+        dxl_apply_goal_pwm_effective();
     }
 
-    /* Goal Current (102, 2 字节, i16): RAM 里的"当前电流上限"。
+    /* Goal Current (102, 2 字节, i16): 当前电流给定/限幅。
      * 语义按模式区分(与 XL330 一致):
      *   模式 0 (Current Control)      -> 直接就是电流给定
      *   其他模式(位置/速度/PWM)        -> 速度环的输出电流限幅 s_vimax
-     * 切换模式时由 Current Limit(38) 复位。 */
+     * 切换模式时由 Current Limit(38) 复位；有效值不得超过 Current Limit。 */
     if(addr <= 102u && end >= 104u)
     {
-        int32_t v = ct_read_le(102u, 2u);
-        int32_t a;
-        if(v >  2500) { v =  2500; }
-        if(v < -2500) { v = -2500; }
-        a = (v < 0) ? -v : v;
-        /* 按方案 C: 只有模式 0(直接给定) 和模式 5(作限幅) 用 Goal Current;
-         * 其他模式只用 Current Limit(38), Goal Current 写了也不影响控制。 */
-        if(s_op_mode == 0u)      { ctrl_set_ref_ma((int16_t)v); }
-        else if(s_op_mode == 5u) { ctrl_vel_set_imax((uint16_t)a); }
+        dxl_apply_goal_current_effective();
     }
 
     /* Goal Velocity (104, 4 字节, i32): 0.229 rpm/单位 */
@@ -1767,6 +1804,21 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
                                (uint16_t)ct_read_le(32u, 2u));
       }
 
+      if(addr <= 37u && end > 36u)
+      {
+          int32_t v = ct_read_le(36u, 2u);
+          int32_t p = v;
+          if(p < 0)   { p = 0; }
+          if(p > 885) { p = 885; }
+          if(p != v)
+          {
+              s_ct_ovr[36] = (uint8_t)((uint16_t)p & 0xFFu);
+              s_ct_ovr[37] = (uint8_t)((uint16_t)p >> 8);
+              ct_mark(36u); ct_mark(37u);
+          }
+          dxl_apply_goal_pwm_effective();
+      }
+
       if(addr <= 39u && end > 38u)
       {
           int32_t v = ct_read_le(38u, 2u);
@@ -1779,13 +1831,10 @@ static void dxl_apply_goals(uint16_t addr, uint16_t n)
               s_ct_ovr[39] = (uint8_t)((uint16_t)cv >> 8);
               ct_mark(38u); ct_mark(39u);
           }
-          /* 模式 5 用 Goal Current 作限幅, 其他模式(含电流模式 0)
-           * 直接用它; 模式 0 这里设置的是过载保护阈值。
-           * 顺带它也是切模式时复位 Goal Current 的基准值。 */
-          if(s_op_mode != 5u)
-          {
-              ctrl_vel_set_imax((uint16_t)cv);
-          }
+          /* 速度/位置/PWM 模式直接作为电流上限；mode 0 这里也是过载
+           * 保护阈值；mode 5 由 Goal Current 与 Current Limit 取较小值。 */
+          ctrl_vel_set_imax((uint16_t)cv);
+          dxl_apply_goal_current_effective();
       }
       if(addr <= 31u && end > 31u)
       {
@@ -2431,11 +2480,70 @@ static void dxl_table_apply(uint16_t addr, uint8_t val, uint8_t flags)
     }
 }
 
+/* 在多字节事务提交前，按“整帧最终值”校验 Goal PWM/Current 是否超过 Limit。
+ * 只在本帧确实写了对应 Goal 时检查；仅降低 Limit 而不写 Goal 仍然允许，
+ * 提交后会按新 Limit 立即收窄实际输出，避免出现“Limit 降不下去”的死锁。
+ * 同时支持 WRITE / SYNC_WRITE / BULK_WRITE / Indirect / REG_WRITE+ACTION。 */
+static uint8_t dxl_tx_goal_limit_check(void)
+{
+    uint8_t pwm_lim[2], cur_lim[2], goal_pwm[2], goal_cur[2];
+    uint8_t pwm_written = 0u, cur_written = 0u;
+    uint16_t i;
+
+    (void)dxl_table_get(36u, &pwm_lim[0]);
+    (void)dxl_table_get(37u, &pwm_lim[1]);
+    (void)dxl_table_get(38u, &cur_lim[0]);
+    (void)dxl_table_get(39u, &cur_lim[1]);
+    (void)dxl_table_get(100u, &goal_pwm[0]);
+    (void)dxl_table_get(101u, &goal_pwm[1]);
+    (void)dxl_table_get(102u, &goal_cur[0]);
+    (void)dxl_table_get(103u, &goal_cur[1]);
+
+    for(i = 0u; i < s_wtx.item_n; i++)
+    {
+        const dxl_tx_item_t *it = &s_wtx.items[i];
+        if((it->flags & DXL_TX_FLAG_DATA_RAM) != 0u) { continue; }
+        switch(it->addr)
+        {
+            case 36u:  pwm_lim[0]  = it->val; break;
+            case 37u:  pwm_lim[1]  = it->val; break;
+            case 38u:  cur_lim[0]  = it->val; break;
+            case 39u:  cur_lim[1]  = it->val; break;
+            case 100u: goal_pwm[0] = it->val; pwm_written = 1u; break;
+            case 101u: goal_pwm[1] = it->val; pwm_written = 1u; break;
+            case 102u: goal_cur[0] = it->val; cur_written = 1u; break;
+            case 103u: goal_cur[1] = it->val; cur_written = 1u; break;
+            default: break;
+        }
+    }
+
+    if(pwm_written != 0u)
+    {
+        int32_t lim = (int32_t)pwm_lim[0] | ((int32_t)pwm_lim[1] << 8);
+        int32_t v   = (int16_t)((uint16_t)goal_pwm[0] |
+                                ((uint16_t)goal_pwm[1] << 8));
+        if(lim > 885) { lim = 885; }
+        if(v > lim || v < -lim) { return DXL_ERR_DATA_LIMIT; }
+    }
+    if(cur_written != 0u)
+    {
+        int32_t lim = (int32_t)cur_lim[0] | ((int32_t)cur_lim[1] << 8);
+        int32_t v   = (int16_t)((uint16_t)goal_cur[0] |
+                                ((uint16_t)goal_cur[1] << 8));
+        if(lim > 2500) { lim = 2500; }
+        if(v > lim || v < -lim) { return DXL_ERR_DATA_LIMIT; }
+    }
+    return 0u;
+}
+
 static uint8_t dxl_tx_end(void)
 {
     uint8_t i;
+    uint8_t e;
 
     if(s_wtx.error != 0u) { return s_wtx.error; }
+    e = dxl_tx_goal_limit_check();
+    if(e != 0u) { return e; }
 
     for(i = 0u; i < s_wtx.item_n; i++)
     {
@@ -3037,12 +3145,13 @@ void dxl_cfg_poll(void)
  * mode 0 (Current Control) 不用这个函数, Goal Current 直接就是电流给定。 */
 static int32_t dxl_eff_cur_limit(void)
 {
-    int32_t v;
-    if(s_op_mode == 5u) { v = ct_read_le(102u, 2u); }   /* Goal Current */
-    else                { v = ct_read_le(38u, 2u); }    /* Current Limit */
-    if(v < 0)    { v = 0; }
-    if(v > 2500) { v = 2500; }
-    return v;
+    if(s_op_mode == 5u)
+    {
+        /* mode 5: Goal Current 是当前上限，但不能超过 Current Limit。 */
+        int32_t v = dxl_goal_current_effective();
+        return (v < 0) ? -v : v;
+    }
+    return dxl_current_limit_code();
 }
 
 /* 把 Goal Current(102) / Goal PWM(100) 复位到对应的 EEPROM 限值,

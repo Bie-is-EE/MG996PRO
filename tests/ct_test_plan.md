@@ -5,7 +5,7 @@
 
 测试脚本：[`ct_test.py`](ct_test.py)
 
-本机最终回归：**375 PASS / 0 FAIL / 6 SKIP**（含 B2 组 31 项及 U9 重启回归）。
+本机最终回归：**394 PASS / 0 FAIL / 6 SKIP**（含 B2 组 31 项、U9 重启回归及 U10 Limit 严格校验）。
 
 ## 1. 环境与前提
 
@@ -58,7 +58,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | Q | Status Return Level(68)=0/1/2 | 0: PING 回；1: PING/READ 回、WRITE 不回；2: 全回 |
 | R | Bus Watchdog(98) | 超时后 Torque 掉电、Goal 写入返回 DATA_RANGE，写 0 清除 |
 | T | 常规可写 EEPROM 项逐项写→读→恢复（ID/Baud/Secondary/Startup/OpMode 由 S/U 单独测；含保护阈值寄存器，不触发保护） | 读回等于写入；不触发保护 |
-| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能及重启保持）、LED、StartupConfig | 各项实际行为符合代码语义 |
+| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能及重启保持）、Goal PWM/Current 严格 Limit、LED、StartupConfig | 各项实际行为符合代码语义 |
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
 | X | 自定义 RAM 参数 | 148~155 字节参数、156~161 电流环 16 位参数默认值/写读回/夹紧；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
@@ -89,8 +89,8 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 31 | Temperature Limit | B/T | 仅寄存器读写；保护动作跳过 |
 | 32/33 | Max Voltage Limit | B/T | 2 字节写 86 读回、恢复 85；写入正常 |
 | 34/35 | Min Voltage Limit | B/T | 2 字节写 61 读回、恢复 60；写入正常 |
-| 36/37 | PWM Limit | B/T | 仅寄存器读写；保护动作跳过 |
-| 38/39 | Current Limit | B/T | 仅寄存器读写；保护动作跳过 |
+| 36/37 | PWM Limit | B/T/U10 | 作为 Goal PWM 上限并立即重新限幅；保护动作跳过 |
+| 38/39 | Current Limit | B/T/U10 | 作为 Goal Current 上限并立即重新限幅；保护动作跳过 |
 | 44–47 | Velocity Limit | B/T/U | 位置环速度上限（U6）；速度模式 Goal Velocity 有效值钳位（U7） |
 | 48–51 | Max Position Limit | B/T/U | 单圈目标高于上限被钳位 |
 | 52–55 | Min Position Limit | B/T/U | 单圈目标低于下限被钳位 |
@@ -110,8 +110,8 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 88/89 | Feedforward 2nd | B/D | 写 10 读回，恢复 0 |
 | 90/91 | Feedforward 1st | B/D | 写 20 读回，恢复 0 |
 | 98 | Bus Watchdog | B/R | 超时停扭矩、写 0 清除 |
-| 100/101 | Goal PWM | B/D/K/U | 写 300/读回；PWM 模式正负输出；bit3 自动使能 |
-| 102/103 | Goal Current | B/D/J/U | 电流模式给定；模式 5 作电流限幅；bit3 自动使能 |
+| 100/101 | Goal PWM | B/D/K/U/U10 | 写 300/读回；PWM 模式正负输出；bit3 自动使能；超过 PWM Limit 返回 Data Limit |
+| 102/103 | Goal Current | B/D/J/U/U10 | 电流模式给定；模式 5 作电流限幅；bit3 自动使能；超过 Current Limit 返回 Data Limit |
 | 104–107 | Goal Velocity | B/D/I/U | 速度模式给定；bit3 自动使能 |
 | 108–111 | Profile Acceleration | B/D/U | 写入后轨迹运动 |
 | 112–115 | Profile Velocity | B/D/U | 写入后轨迹运动 |
@@ -147,6 +147,27 @@ XL330 e-Manual 的 Drive Mode(10) bit3 描述为“收到给定命令时，若 T
   内部 `s_drive_mode`）；
 - 每次切换模式/bit3 后等待配置落盘，排除 Flash 保存期间自动使能被延后导致的误判；
 - U9 结束恢复到位置模式、DriveMode=0、Torque=0。
+
+### U10 Goal PWM/Current 严格 Limit
+
+按 XL330 控制表范围，`Goal PWM(100)` 不得超过 `PWM Limit(36)`，
+`Goal Current(102)` 不得超过 `Current Limit(38)`。`ct_test.py` 的 U10 覆盖：
+
+- `PWM Limit=300` 时写 `Goal PWM=301` 返回 `DATA_LIMIT(6)`，原值不变；
+- 同帧写入 `Goal PWM=301` + 合法的 `Goal Current=600`，整帧失败且两者都不变；
+- PWM Limit 从 885 降到 300 后，已有 `Goal PWM=800` 的寄存器读回仍为 800，
+  但 `Present PWM` 被限制到约 300（实际输出已收窄）；
+- 降 Limit 后再写 `Goal PWM=801` 返回 `DATA_LIMIT`；
+- `Current Limit=500` 时写 `Goal Current=600/401` 返回 `DATA_LIMIT`，不改变原值；
+- 每个 Limit 写入后恢复默认值，测试结束保持 Torque=0。
+
+mode 0/5 的内部控制量由 `tests/limit_internal_test.py` 另外验证：
+
+- mode 0：`Goal Current=1500`、`Current Limit` 从 2200 降到 500 后，
+  `s_ref_ma` 立即从 1500 收窄到 500；抬回 2200 后回到 1500；
+- mode 5：`Goal Current=600`、`Current Limit` 从 1000 降到 400 时，
+  `s_vimax` 从 600 收到 400；抬回 1000 后回到 600；
+- PWM 模式：Limit 885/300 时内部 `s_limit` / `s_goal_duty` 分别为 903/338。
 
 ### W 配置追加日志测试
 
@@ -209,6 +230,22 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
 - 测试关闭 Torque 并保持关闭，结束后恢复 149~152 / 156~161 原值。
 - 本机实测：32 PASS / 0 FAIL。
 
+### U10 Goal PWM/Current Limit 内部控制层测试（需 WCH-Link）
+
+```bash
+MG996PRO_PORT=/dev/ttyUSB0 python3 tests/limit_internal_test.py
+```
+
+- PWM 模式：Limit 885 时写 GoalPWM=800，`s_limit`/`s_goal_duty` 为 903；
+  Limit 降到 300 后立即变为 338，寄存器读回仍为 800；
+- mode 0：CurrentLimit 2200 时 GoalCurrent=1500，`s_ref_ma=1500`；
+  CurrentLimit 降到 500 后 `s_ref_ma` 和 `s_vimax` 都收窄到 500，恢复 2200 后
+  `s_ref_ma` 回到 1500；
+- mode 5：GoalCurrent=600、CurrentLimit=1000 时 `s_vimax=600`；Limit 降到 400
+  后为 400，恢复 1000 后回到 600；
+- 结束时恢复 Operating Mode、Drive Mode、PWM Limit、Current Limit，Torque 保持 0。
+- 本机实测：13 PASS / 0 FAIL。
+
 ### Y3 上电电压保护不误报（需实际母线在 6.0~7.0V）
 
 `ct_test.py` 在最终清理前增加此回归，验证母线电压滤波初值不会在
@@ -232,7 +269,6 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ctrl_custom_internal_test.py
 - 过压/欠压保护（bit0，50 ms）
 - Shutdown(63) 掩码选择停机行为
 - Hardware Error / Alert(bit7) 状态与状态包错误位
-- Current Limit(38) / PWM Limit(36) 的实际限幅/触发行为
 - 保护类温度/电压/电流阈值的保护触发
 
 阈值寄存器本身的默认值、读写和恢复在 B/T 组覆盖。

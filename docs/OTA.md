@@ -23,7 +23,7 @@
 | `0x0000E000–0x0000EFFF` | `0x0800E000` | 4 KB | 控制表备份页，OTA 不动 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 40,712 B，App 区余量 8,184 B。Debug App 占 61,776 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 41,476 B，App 区余量 7,420 B。Debug App 占 61,776 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -197,7 +197,7 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 40,712 B）：
+实测（Release 41,476 B）：
 
 - 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成
