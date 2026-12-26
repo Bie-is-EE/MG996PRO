@@ -15,6 +15,7 @@
 #include "stream.h"
 #include "ctrl.h"
 #include "sensor.h"
+#include "mg_cal.h"
 
 void NMI_Handler(void) __attribute__((interrupt()));
 void HardFault_Handler(void) __attribute__((interrupt()));
@@ -192,6 +193,12 @@ void TIM3_IRQHandler(void)
             {
                 uint16_t th14 = sens_enc_angle(encv);
                 g_enc_raw_th14 = th14;
+                /* 出厂校准：磁铁翻面时只反转传感器角度方向，不改电机输出。
+                 * 必须在 DriveMode bit0 和 PLL/多圈累计之前应用。 */
+                if(g_mg_enc_invert != 0u)
+                {
+                    th14 = (uint16_t)((16384u - th14) & 0x3FFFu);
+                }
                 /* Drive Mode bit0 = 方向反转: 在源头把 14 位角度取反
                  * (0<->16383 镜像), 后面 PLL/多圈累加/位置反馈全部自动跟随。 */
                 {

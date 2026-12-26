@@ -52,7 +52,7 @@ LDFLAGS := $(COMMON) -nostartfiles -Xlinker --gc-sections \
            -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map
 LDLIBS  := -lc -lm
 
-APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c
+APP_SRC := main.c system_ch32v20x.c ch32v20x_it.c debug.c sensor.c motor.c stream.c ctrl.c traj.c mg_cal.c
 ifeq ($(MODE),release)
   APP_SRC += dxl.c
 endif

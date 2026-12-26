@@ -39,6 +39,17 @@ static volatile uint32_t s_cur_avg = 2048u*16u; /* 平均幅值 Q4 定点(×16),
 static volatile uint32_t s_cur_hold = 2048u*16u;/* 环路执行那一刻的快照(Q4), 遥测用 */
 static volatile uint16_t s_cur_pos = 0;      /* 上次处理到的 DMA 位置 */
 static volatile uint8_t  s_cur_busy = 0;     /* 突发采集期间置 1, 暂停平均 */
+static volatile uint16_t s_cur_zero_q4 = 2048u*16u;      /* ADC 零点(Q4) */
+static volatile uint16_t s_cur_zero_mag_q4 = 0u;         /* 零电流整流底噪(Q4) */
+
+/* 电流零点校准：先收 1024 点原始采样求 ADC 中点，再收 1024 点
+ * 求相对于该中点的平均绝对偏差，作为零电流时的整流底噪。 */
+#define CUR_CAL_NSAMP   1024u
+static volatile uint8_t  s_cur_cal_state = 0u;  /* 0=idle 1=raw 2=mag 3=done */
+static volatile uint32_t s_cur_cal_sum = 0u;
+static volatile uint32_t s_cur_cal_count = 0u;
+static volatile uint16_t s_cur_cal_zero_q4 = 0u;
+static volatile uint16_t s_cur_cal_mag_q4 = 0u;
 
 void sens_cur_init(void)
 {
@@ -136,26 +147,124 @@ void sens_cur_avg_isr(void)
         n = CUR_MAX_N;
     }
 
+    /* 出厂校准采样期间暂停正常电流平均。 */
+    if(s_cur_cal_state == 1u)
+    {
+        for(i = 0; i < n; i++)
+        {
+            idx = (uint16_t)((s_cur_pos + i) % CUR_NSAMP);
+            sum += (uint32_t)s_cur_adc[idx];
+        }
+        s_cur_cal_sum += sum;
+        s_cur_cal_count += n;
+        s_cur_pos = pos;
+        if(s_cur_cal_count >= CUR_CAL_NSAMP)
+        {
+            uint32_t z = (s_cur_cal_sum * 16u + (s_cur_cal_count / 2u))
+                       / s_cur_cal_count;
+            if(z > 65535u) { z = 65535u; }
+            s_cur_cal_zero_q4 = (uint16_t)z;
+            s_cur_cal_sum = 0u;
+            s_cur_cal_count = 0u;
+            s_cur_cal_state = 2u;
+        }
+        return;
+    }
+    if(s_cur_cal_state == 2u)
+    {
+        for(i = 0; i < n; i++)
+        {
+            int32_t d;
+            idx = (uint16_t)((s_cur_pos + i) % CUR_NSAMP);
+            d = (int32_t)s_cur_adc[idx] * 16 - (int32_t)s_cur_cal_zero_q4;
+            sum += (uint32_t)((d < 0) ? -d : d);
+        }
+        s_cur_cal_sum += sum;
+        s_cur_cal_count += n;
+        s_cur_pos = pos;
+        if(s_cur_cal_count >= CUR_CAL_NSAMP)
+        {
+            uint32_t m = (s_cur_cal_sum + (s_cur_cal_count / 2u))
+                       / s_cur_cal_count;
+            if(m > 65535u) { m = 65535u; }
+            s_cur_cal_mag_q4 = (uint16_t)m;
+            s_cur_cal_sum = 0u;
+            s_cur_cal_count = 0u;
+            s_cur_cal_state = 3u;
+        }
+        return;
+    }
+    if(s_cur_cal_state == 3u)
+    {
+        s_cur_pos = pos;
+        return;
+    }
+
     for(i = 0; i < n; i++)
     {
         int32_t d;
         idx = (uint16_t)((s_cur_pos + i) % CUR_NSAMP);
-        d   = (int32_t)s_cur_adc[idx] - 2048;
+        d   = (int32_t)s_cur_adc[idx] * 16 - (int32_t)s_cur_zero_q4;
         sum += (uint32_t)((d < 0) ? -d : d);
     }
     s_cur_pos = pos;
-    /* Q4 定点: 24 点平均本来有亚码分辨率, 用整数 sum/n 会把它截掉,
-     * 而 1 个 ADC 码 = 1.6mA -> 低电流时反馈量化误差达 8% -> 环路抖。
-     * 保留 4 位小数后分辨率变成 0.1mA。 */
-    s_cur_avg = 2048u * 16u + (sum * 16u) / n;
+    /* Q4 定点: sum 已经是 Q4，平均直接保留 0.1mA 分辨率。再减去
+     * 工厂校准得到的零电流整流底噪（没有校准时为 0）。 */
+    {
+        uint32_t mag = (sum + (n / 2u)) / n;
+        if(mag > (uint32_t)s_cur_zero_mag_q4)
+        {
+            mag -= (uint32_t)s_cur_zero_mag_q4;
+        }
+        else
+        {
+            mag = 0u;
+        }
+        s_cur_avg = 2048u * 16u + mag;
+    }
 }
 
 /* 最近一个采样点的幅值 */
 uint16_t sens_cur_adc(void)
 {
     uint16_t idx = (s_cur_pos == 0u) ? (uint16_t)(CUR_NSAMP - 1u) : (uint16_t)(s_cur_pos - 1u);
-    int32_t  d   = (int32_t)s_cur_adc[idx] - 2048;
-    return (uint16_t)(2048u + (uint32_t)((d < 0) ? -d : d));
+    int32_t  d   = (int32_t)s_cur_adc[idx] * 16 - (int32_t)s_cur_zero_q4;
+    return (uint16_t)(2048u + (uint32_t)((d < 0) ? -d : d) / 16u);
+}
+
+void sens_cur_set_zero_q4(uint16_t zero_q4, uint16_t mag_zero_q4)
+{
+    s_cur_zero_q4 = zero_q4;
+    s_cur_zero_mag_q4 = mag_zero_q4;
+}
+
+void sens_cur_cal_start(void)
+{
+    s_cur_cal_sum = 0u;
+    s_cur_cal_count = 0u;
+    s_cur_cal_zero_q4 = 0u;
+    s_cur_cal_mag_q4 = 0u;
+    s_cur_cal_state = 1u;
+}
+
+uint8_t sens_cur_cal_done(void)
+{
+    return (s_cur_cal_state == 3u) ? 1u : 0u;
+}
+
+uint8_t sens_cur_cal_get(uint16_t *zero_q4, uint16_t *mag_zero_q4)
+{
+    if(s_cur_cal_state != 3u) { return 0u; }
+    if(zero_q4 != NULL) { *zero_q4 = s_cur_cal_zero_q4; }
+    if(mag_zero_q4 != NULL) { *mag_zero_q4 = s_cur_cal_mag_q4; }
+    return 1u;
+}
+
+void sens_cur_cal_abort(void)
+{
+    s_cur_cal_sum = 0u;
+    s_cur_cal_count = 0u;
+    s_cur_cal_state = 0u;
 }
 
 /* 环路执行那一刻的平均值快照。

@@ -21,6 +21,13 @@ void     sens_cur_avg_isr(void);          /* TIM3 更新中断里调用(40kHz) *
 void     sens_cur_hold(void);             /* 环路执行时快照一次 */
 uint32_t sens_cur_avg_q4(void);           /* 环路用: Q4 定点平均(0.1mA 分辨率) */
 
+/* 出厂校准：电流零点（ADC 中点及其零电流整流底噪） */
+void     sens_cur_set_zero_q4(uint16_t zero_q4, uint16_t mag_zero_q4);
+void     sens_cur_cal_start(void);
+uint8_t  sens_cur_cal_done(void);
+uint8_t  sens_cur_cal_get(uint16_t *zero_q4, uint16_t *mag_zero_q4);
+void     sens_cur_cal_abort(void);
+
 /* ---- 突发采集: 连续转换 + DMA, 采完自动恢复触发模式 ---- */
 int      sens_burst_capture(uint16_t *buf, uint16_t n);
 

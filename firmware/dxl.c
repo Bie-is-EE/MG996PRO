@@ -4,6 +4,8 @@
 #include "prof.h"
 #include "ota.h"
 #include "fw_version.h"
+#include "sensor.h"
+#include "mg_cal.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -205,6 +207,8 @@ typedef char dxl_cfg_slots_check[(DXL_CFG_SLOTS == 20u) ? 1 : -1];
  * 破坏备份；备份格式和字节偏移也不依赖配置日志的 204B 槽格式。
  * 页内使用 2 个 256B 交错槽；单槽用 256B fast page erase/program，
  * 写失败或掉电时另一槽仍保留上一份有效备份。 */
+/* 注意: 页末 0xEE00/0xEF00 两个槽保留给 mg_cal.c 的出厂校准记录，
+ * 增加用户备份槽时不能占用这两槽。 */
 #define DXL_BACKUP_ADDR          0x0800E000u
 #define DXL_BACKUP_SLOT_SIZE     0x100u
 #define DXL_BACKUP_SLOTS         2u
@@ -1310,6 +1314,155 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                 if(dxl_backup_restore_eeprom() == 0u) { err = DXL_ERR_RESULT_FAIL; }
             }
             if(id != DXL_BROADCAST_ID) { dxl_send(id, err, 0, 0u); }
+            break;
+        }
+        /* MG996Pro 出厂校准扩展指令(0x60)。不使用控制表寄存器。
+         *   0x01 GET  : 读回校准状态和电流零点
+         *   0x02 RUN  : [0x02, flags] 采电流零点并保存；flags bit0=编码器反向
+         *   0x03 CLEAR: 清除校准记录
+         * RUN/CLEAR 成功后自动 REBOOT，使新方向在启动时干净生效。 */
+        case DXL_INST_MG_FACTORY_CAL:
+        {
+            uint8_t err = 0u;
+            uint8_t sub;
+            uint8_t data[6];
+            uint8_t data_len = 0u;
+
+            if(plen < 1u)
+            {
+                if(id != DXL_BROADCAST_ID)
+                {
+                    dxl_send(id, DXL_ERR_DATA_LENGTH, 0u, 0u);
+                }
+                break;
+            }
+            sub = param[0];
+
+            if(sub == DXL_MGCAL_GET)
+            {
+                if(id == DXL_BROADCAST_ID) { break; }
+                if(plen != 1u)
+                {
+                    dxl_send(id, DXL_ERR_DATA_LENGTH, 0u, 0u);
+                    break;
+                }
+                data[0] = (uint8_t)((mg_cal_valid() ? 1u : 0u) |
+                                    (mg_cal_invert() ? 2u : 0u));
+                data[1] = 0u;
+                {
+                    uint16_t z = mg_cal_cur_zero_q4();
+                    uint16_t m = mg_cal_cur_zero_mag_q4();
+                    data[2] = (uint8_t)(z & 0xFFu);
+                    data[3] = (uint8_t)(z >> 8);
+                    data[4] = (uint8_t)(m & 0xFFu);
+                    data[5] = (uint8_t)(m >> 8);
+                }
+                dxl_send(id, 0u, data, 6u);
+                break;
+            }
+
+            if(sub == DXL_MGCAL_RUN)
+            {
+                if(plen != 2u) { err = DXL_ERR_DATA_LENGTH; }
+                else if((param[1] & (uint8_t)~DXL_MGCAL_FLAG_INVERT) != 0u)
+                {
+                    err = DXL_ERR_DATA_RANGE;
+                }
+            }
+            else if(sub == DXL_MGCAL_CLEAR)
+            {
+                if(plen != 1u) { err = DXL_ERR_DATA_LENGTH; }
+            }
+            else
+            {
+                if(id != DXL_BROADCAST_ID)
+                {
+                    dxl_send(id, DXL_ERR_DATA_RANGE, 0u, 0u);
+                }
+                break;
+            }
+
+            /* 校准和清除都会写 Flash，禁止广播/Secondary，且必须
+             * Torque=0、没有待落盘配置或重启请求。 */
+            if(id == DXL_BROADCAST_ID) { break; }
+            if(err == 0u && s_req_secondary != 0u) { err = DXL_ERR_ACCESS; }
+            if(err == 0u && ctrl_enabled() != 0u)  { err = DXL_ERR_ACCESS; }
+            if(err == 0u && (s_cfg_saving != 0u || s_cfg_dirty != 0u ||
+                             s_reboot_req != 0u || s_ota_reboot_req != 0u ||
+                             s_restore_eeprom_reboot_req != 0u ||
+                             s_factory_reset_req != 0u))
+            {
+                err = DXL_ERR_RESULT_FAIL;
+            }
+
+            if(err == 0u)
+            {
+                /* 明确关输出，防止硬件仍处于上一次驱动的残留状态。 */
+                ctrl_set_enable(0u);
+                s_cfg_torque_pending = 0u;
+
+                if(sub == DXL_MGCAL_CLEAR)
+                {
+                    if(mg_cal_clear() == 0u) { err = DXL_ERR_RESULT_FAIL; }
+                }
+                else
+                {
+                    uint16_t t0;
+                    uint16_t z = 0u, m = 0u;
+                    uint8_t  ok = 0u;
+
+                    /* Torque 关闭后等一小段让电流通路稳定，再开始
+                     * 两阶段采样（原始 ADC 中点 + 零电流整流底噪）。 */
+                    t0 = DXL_WD_NOW_MS();
+                    while((uint16_t)(DXL_WD_NOW_MS() - t0) < 10u) { }
+                    sens_cur_cal_abort();
+                    sens_cur_cal_start();
+                    t0 = DXL_WD_NOW_MS();
+                    while(sens_cur_cal_done() == 0u)
+                    {
+                        if((uint16_t)(DXL_WD_NOW_MS() - t0) > 100u) { break; }
+                    }
+                    if(sens_cur_cal_done() != 0u)
+                    {
+                        ok = sens_cur_cal_get(&z, &m);
+                    }
+                    sens_cur_cal_abort();
+
+                    /* 1ADC码≈1.6mA。零点应在1.65V附近；零电流底噪
+                     * 超过约100mA说明电机不在零电流状态，拒绝保存。 */
+                    if(ok == 0u ||
+                       z < (1536u * 16u) || z > (2560u * 16u) ||
+                       m > (64u * 16u))
+                    {
+                        err = DXL_ERR_RESULT_FAIL;
+                    }
+                    else if(mg_cal_save((param[1] & DXL_MGCAL_FLAG_INVERT)
+                                        ? 1u : 0u, z, m) == 0u)
+                    {
+                        err = DXL_ERR_RESULT_FAIL;
+                    }
+                    else
+                    {
+                        data[0] = (uint8_t)(1u |
+                                   ((param[1] & DXL_MGCAL_FLAG_INVERT)
+                                    ? 2u : 0u));
+                        data[1] = 0u;
+                        data[2] = (uint8_t)(z & 0xFFu);
+                        data[3] = (uint8_t)(z >> 8);
+                        data[4] = (uint8_t)(m & 0xFFu);
+                        data[5] = (uint8_t)(m >> 8);
+                        data_len = 6u;
+                    }
+                }
+            }
+
+            if(id != DXL_BROADCAST_ID)
+            {
+                dxl_send(id, err,
+                         (err == 0u && data_len != 0u) ? data : NULL,
+                         (err == 0u) ? data_len : 0u);
+            }
+            if(err == 0u) { s_reboot_req = 1u; }
             break;
         }
         /* FACTORY_RESET (0x06): 恢复本工程出厂默认并自动重启。

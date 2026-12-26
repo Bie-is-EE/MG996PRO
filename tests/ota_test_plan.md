@@ -71,11 +71,12 @@ python3 scripts/ota.py \
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
 - Bootloader HELLO protocol=2、版本 `0x0105`、app_valid=1（App 有效、由触发进入）
-- 镜像为普通 Release .bin（当前 41,504 B，无尾部元数据）
-- 发送 163 页完成
+- 镜像为普通 Release .bin（当前 43,296 B，无尾部元数据）
+- 发送 170 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
-- OTA 前后 `Backup Ready(147)` 保持为 1，控制表备份页未被擦除
+- OTA 前后 `Backup Ready(147)` 保持为 1，控制表备份页未被擦除；
+  出厂校准记录也保持不变（若已校准）
 - OTA 日志不显示镜像版本，也不传输 App 版本
 - 约 3.5 s（1 Mbps，本机实测）
 - 触发、收发、CRC、描述页提交全流程无超时
@@ -91,7 +92,7 @@ python3 scripts/ota.py \
 
 - 让 App 触发进入 Bootloader
 - BEGIN 使用错误的 app_crc32（正确值 xor 1）
-- 发送完整 163 页，END 必须返回 `CRC_ERR (8)`
+- 发送完整 170 页，END 必须返回 `CRC_ERR (8)`
 - 描述页不得变为有效；随后用正确镜像重新 OTA 成功
 
 本机实测：END 返回状态 8；重刷正确镜像后 App 正常启动。

@@ -29,6 +29,8 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 - **烧录/DXL 上位机**（`flash_ui/`）：多舵机扫描与固件版本显示、MG996Pro 自定义寄存器读取、原始地址读写、单台 TTL OTA
 - **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
 - **保护**：默认电流限幅 2200 mA、温度保护 70 °C、过流/过温保护；力矩关闭时高阻滑行
+- **出厂校准**：DXL 扩展指令 `0x60` 保存磁铁方向反转和电流零点/零电流整流底噪；
+  记录独立于控制表 EEPROM，OTA 与 `FACTORY_RESET` 保留，不改变 `Backup Ready`
 - **开发脚本**：工具链/SDK/OpenOCD 安装、烧写、串口抓包、总线回环、控制表测试
 
 ---
@@ -178,7 +180,8 @@ bash host_ui/start.sh 8081
 ### 6. TTL OTA 升级
 
 正式版采用 8 KB 常驻 Bootloader + 单 App 槽，App 从 `0x2100` 开始；OTA 不动
-`0x0800E000` 的控制表备份页和 `0x0800F000` 的配置追加日志。备份/RAM Restore
+`0x0800E000` 的控制表备份页（含出厂校准槽）和 `0x0800F000` 的配置追加日志。
+备份/RAM Restore
 见 [docs/CONTROL_TABLE_BACKUP.md](docs/CONTROL_TABLE_BACKUP.md)。App 通过 DXL
 写 RAM 地址 `167=1` 触发升级，
 Bootloader 固定使用 1 Mbps 轻量裸帧协议；版本号由 `firmware/fw_version.h`
@@ -275,6 +278,9 @@ V1.0 之前的原理图不在当前公开仓库中。
 
 - [tests/ct_test_plan.md](tests/ct_test_plan.md)：控制表逐项测试计划（保护动作类本轮跳过）
 - [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
+- [tests/factory_cal_test_plan.md](tests/factory_cal_test_plan.md)：出厂校准测试计划与实测结果
+- [tests/factory_cal_test.py](tests/factory_cal_test.py)：出厂校准回归脚本（无需用户备份槽）
+- [scripts/factory_cal.py](scripts/factory_cal.py)：出厂校准上位机（读取/校准/清除）
 - [tests/limit_internal_test.py](tests/limit_internal_test.py)：Limit 内部控制量验证（需要 WCH-Link/OpenOCD）
 - [tests/ctrl_custom_internal_test.py](tests/ctrl_custom_internal_test.py)：自定义 RAM 参数下发验证（需要 WCH-Link/OpenOCD）
 - [tests/ota_test_plan.md](tests/ota_test_plan.md)：Bootloader/TTL OTA 测试计划
@@ -311,6 +317,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 | [host_ui/README.md](host_ui/README.md) | MG996Pro调试功能与使用说明 |
 | [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md) | MG996Pro 控制表、与 XL330-M288 的差异及未实现功能 |
 | [docs/CONTROL_TABLE_BACKUP.md](docs/CONTROL_TABLE_BACKUP.md) | 控制表备份、RAM 恢复、Factory Reset 与 Bootloader 兼容说明 |
+| [docs/FACTORY_CALIBRATION.md](docs/FACTORY_CALIBRATION.md) | 出厂校准扩展指令 0x60、电流零点与 Flash 记录 |
 | [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md) | Dynamixel 2.0 从站实现状态与分步计划 |
 | [docs/OTA.md](docs/OTA.md) | Bootloader 布局、App 描述页、TTL OTA 协议与恢复流程 |
 | [flash_ui/README.md](flash_ui/README.md) | 烧录/DXL 浏览器上位机功能与使用说明 |

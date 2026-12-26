@@ -11,25 +11,40 @@ Startup Configuration 的 RAM Restore。可以用 Dynamixel Wizard 2.0 的
 - [DYNAMIXEL Wizard Backup and Restore](https://docs.robotis.com/docs/software/dynamixel_wizard_2_0/advanced_features/#backup-and-restore)
 - [Protocol 2.0 Control Table Backup(0x20)](https://docs.robotis.com/docs/dxl/protocol/protocol2/#control-table-backup-0x20)
 
+出厂校准记录也存放在备份页的高地址保留槽，但使用独立 magic、CRC 和槽位，
+不算作用户备份；格式与指令见
+[FACTORY_CALIBRATION.md](FACTORY_CALIBRATION.md)。
+只有校准记录、没有用户备份时，`Backup Ready(147)` 仍为 0。
+
 ## Flash 布局
 
 | 地址 | 大小 | 用途 |
 |---|---:|---|
 | `0x00002100–0x0000DFFF` | 48,896 B | App 最大区域 |
-| `0x0000E000–0x0000EFFF` | 4 KB | 控制表备份区 |
+| `0x0000E000–0x0000EFFF` | 4 KB | 控制表备份页，见下 |
 | `0x0000F000–0x0000FFFF` | 4 KB | 配置追加日志 |
 
-备份区与配置日志分开，因此配置日志换页擦除、`FACTORY_RESET` 和 TTL OTA
-都不会破坏备份。备份区不在 OTA 擦除范围内（Bootloader 版本 `0x0105` 起：
-OTA 擦除到 `0xDFFF` 为止）。旧 Bootloader（`0x0104`）会擦到 `0xEFFF`，因此
-启用备份前必须先把 Bootloader 升级到 `0x0105`。
+备份页内部分区：
 
-备份页内有两个 256 B 交错槽，记录包含 magic、格式版本、序号、CRC32、固定
+| 地址范围 | 大小 | 用途 |
+|---|---:|---|
+| `0x0000E000–0x0000E1FF` | 512 B | 用户备份的两个 256 B 交错槽 |
+| `0x0000E200–0x0000EDFF` | 3,072 B | 预留 |
+| `0x0000EE00–0x0000EFFF` | 512 B | 出厂校准的两个 256 B 交错槽 |
+
+备份页与配置日志分开，因此配置日志换页擦除、`FACTORY_RESET` 和 TTL OTA
+都不会破坏用户备份或出厂校准记录。备份页不在 OTA 擦除范围内
+（Bootloader 版本 `0x0105` 起：OTA 擦除到 `0xDFFF` 为止）。旧 Bootloader
+（`0x0104`）会擦到 `0xEFFF`，因此启用备份/校准前必须先把 Bootloader 升级到
+`0x0105`。
+
+用户备份使用两个 256 B 交错槽，记录包含 magic、格式版本、序号、CRC32、固定
 payload 和 84 B 保留区，总长 256 B。写入时擦除较旧槽、写入新记录并校验；
-另一槽保留上一份有效备份。上电选择序号最大且 CRC 正确的记录。
+另一槽保留上一份有效备份。上电选择序号最大且 CRC 正确的记录。该扫描只针对
+前两个用户备份槽，不看高地址的出厂校准槽。
 
 > 整片 Flash 擦除（例如 WCH-Link 的整片擦除）仍可能清除备份区；正常 TTL OTA
-> 以及 `FACTORY_RESET` 不会。
+> 以及 `FACTORY_RESET` 不会。校准记录同样会被整片擦除清除。
 
 ## 备份内容
 
@@ -54,6 +69,8 @@ MG996Pro 额外把自定义 RAM 参数 `148~161` 一并写入备份，包括死�
 - Present 值、Realtime Tick、Moving 等运行时状态
 - Status Return Level(68)、Bus Watchdog(98)
 - Indirect Data(224~251)（只备份 Indirect Address 映射本身）
+- 出厂校准记录（方向标志、电流零点/底噪）——这是单台硬件属性，不能随
+  EEPROM 备份恢复到另一台设备
 
 不恢复 Goal 和 Torque Enable 是安全设计，避免上电后按旧目标突然动作。
 
@@ -113,6 +130,10 @@ RAM 恢复在模式初始化、默认增益/Profile 复位之后、上电扭矩�
 `FACTORY_RESET` 只复位活动 EEPROM/RAM 和配置日志，不擦除备份区；
 `Backup Ready(147)` 仍为 1。复位后的 `Startup Configuration` 为 0，所以不会自动
 恢复 RAM；需要时可通过 `Restore EEPROM` 指令取回备份设置，或重新设置 bit1。
+
+校准记录独立于 EEPROM/RAM，也不受 Control Table Backup 和 Factory Reset
+影响；设备启动时始终加载。只有整片擦除或会覆盖 `0xE000~0xEFFF` 的烧录才会
+清除它。详见 [FACTORY_CALIBRATION.md](FACTORY_CALIBRATION.md)。
 
 FACTORY_RESET 的三种参数：
 

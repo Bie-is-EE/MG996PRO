@@ -168,6 +168,12 @@
 - FACTORY_RESET 已支持 0xFF / 0x01 / 0x02 三种语义，以及“广播 + 0xFF 不执行”的
   安全限制；成功后自动重启并闪灯 4 次
 
+### 第 11 步：MG996Pro 出厂校准（项目自定义）
+- 扩展指令 `0x60`：GET_STATUS / CALIBRATE / CLEAR
+- 保存编码器方向反转和电流零点（ADC 中点 + 零电流整流底噪），不占控制表寄存器
+- 记录独立于用户 EEPROM 备份，不改变 `Backup Ready(147)`
+- 协议、持久性和工具见 [FACTORY_CALIBRATION.md](FACTORY_CALIBRATION.md)
+
 ## 验收流程
 
 当前以自动化回归测试为主：

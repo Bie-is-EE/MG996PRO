@@ -9,6 +9,14 @@
 7.4 V，不在 6.0~7.0 V 测试窗口）；Y3 执行时对应 **405 PASS / 0 FAIL / 6 SKIP**。
 统计含 B2 备份、U9 重启回归、U10 Limit 严格校验及 U11 安全默认目标。
 
+> 说明（2026-12-27）：上述 400 PASS 是出厂校准扩展指令（0x60）加入前的全量
+> 基线。该功能加入后已用独立的
+> [factory_cal_test.py](factory_cal_test.py) 做回归（**21 PASS / 0 FAIL /
+> 0 SKIP**），未在本轮重跑本页的全量控制表测试：本页 B2 会创建用户备份并把
+> `Backup Ready` 置 1，而本轮需要保持无用户备份状态以验证校准记录不依赖它。
+> 校准测试范围、结果及后续运行方式见
+> [factory_cal_test_plan.md](factory_cal_test_plan.md)。
+
 ## 1. 环境与前提
 
 - 固件：`release`（Bootloader 安装在 0x0000，App 在 0x2100；本测试只通过 DXL 验证 App）

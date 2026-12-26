@@ -20,10 +20,12 @@ XL330-M288 的控制表进行调试。
   4（Extended Position）、5（Current-based Position）、16（PWM）
 - 支持的协议指令：PING(0x01)、READ(0x02)、WRITE(0x03)、REG_WRITE(0x04)、
   ACTION(0x05)、FACTORY_RESET(0x06)、REBOOT(0x08)、
-  CONTROL_TABLE_BACKUP(0x20)、SYNC_READ(0x82)、
+  CONTROL_TABLE_BACKUP(0x20)、MG_FACTORY_CAL(0x60)、SYNC_READ(0x82)、
   SYNC_WRITE(0x83)、BULK_READ(0x92)、BULK_WRITE(0x93)
 - 控制表备份、Restore EEPROM、Backup Ready 和上电 RAM Restore 见
   [CONTROL_TABLE_BACKUP.md](CONTROL_TABLE_BACKUP.md)
+- 出厂校准扩展指令 `0x60`（方向反转、电流零点、记录格式）见
+  [FACTORY_CALIBRATION.md](FACTORY_CALIBRATION.md)
 - 自动测试覆盖见 [tests/ct_test_plan.md](../tests/ct_test_plan.md) 第 4 节
 
 ## 说明
@@ -205,7 +207,7 @@ XL330-M288 的控制表进行调试。
 | 158~159 | 2 | CUR_KI 电流环 Ki，16 位小端，单位 0.1，默认 6000（600.0），范围 0~30000（0~3000.0） |
 | 160~161 | 2 | CUR_LPF 电流反馈低通 α，16 位小端，单位 0.0001，默认 400（0.04），范围 100~10000（0.01~1.0） |
 | 162~164 | 3 | 保留，读取为 0，写入返回 Data Range |
-| 165~166 | 2 | DriveMode 反转前的原始 14 位编码器角度（小端，只读） |
+| 165~166 | 2 | 未经出厂方向校准和 DriveMode 反转的原始 14 位编码器角度（小端，只读） |
 | 167 | 1 | OTA 触发（只写）：写 1 在整帧写入成功后关闭扭矩并复位进入 Bootloader；读回 0 |
 
 说明：
@@ -218,6 +220,14 @@ XL330-M288 的控制表进行调试。
   DXL 读回与控制层实际生效值一致。Kp/Ki/α 的单位与 host_ui 参数帧 25/26/27 一致。
 - 旧配置诊断（落盘结果/槽位/序号、主循环间隔、编码器 CRC 计数）已全部移除；除上表外不再有旧地址定义。
 - 测试脚本的 U8 用例使用 165~166 验证 DriveMode bit0 的物理转向相反。
+
+## MG996Pro 自定义指令：出厂校准(0x60)
+
+不使用控制表寄存器。`GET_STATUS`、`CALIBRATE`、`CLEAR` 三个子命令分别
+读取校准、采电流零点并保存、清除校准；数据放在状态包参数中。校准记录在
+备份页高地址独立保存，不影响 `Backup Ready(147)`，也不进入 EEPROM 备份
+payload。完整协议、校验约束、持久性和上位机用法见
+[FACTORY_CALIBRATION.md](FACTORY_CALIBRATION.md)。
 
 ### 写入事务
 

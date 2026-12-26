@@ -20,10 +20,10 @@
 | `0x00000000–0x00001FFF` | `0x08000000` | 8 KB | Bootloader |
 | `0x00002000–0x000020FF` | `0x08002000` | 256 B | App 描述页（提交标记） |
 | `0x00002100–0x0000DFFF` | `0x08002100` | 48,896 B | App 代码 |
-| `0x0000E000–0x0000EFFF` | `0x0800E000` | 4 KB | 控制表备份页，OTA 不动 |
+| `0x0000E000–0x0000EFFF` | `0x0800E000` | 4 KB | 用户备份页和出厂校准记录，OTA 不动 |
 | `0x0000F000–0x0000FFFF` | `0x0800F000` | 4 KB | 配置追加日志，OTA 不动 |
 
-当前 Release App 占 41,504 B，App 区余量 7,392 B。Debug App 占 61,776 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
+当前 Release App 占 43,296 B，App 区余量 5,600 B。Debug App 占 62,616 B，**放不进带 Bootloader 的布局**，所以 Debug 不参与 OTA。
 
 Bootloader 与 App 使用不同的 startup：
 
@@ -197,12 +197,13 @@ DATA 重复发送（例如 ACK 丢失）时，如果 offset 小于已推进的�
 - App 描述页和 App 区在 BEGIN 时一次性擦除，END 时最后写描述页
 - Bootloader 本体不会被 OTA 擦除；更新 Bootloader 仍需 WCH-Link
 
-实测（Release 41,504 B）：
+实测（Release 43,296 B）：
 
 - 1 Mbps Bootloader OTA：约 3.5 s（含触发与连接）
 - 掉电/中途断开后：复位重新进入 Bootloader，重发可完成
 - 错误 App CRC32：END 返回 `CRC_ERR`，描述页仍无效
-- OTA 前后 `MovingThreshold`、ID、模式等配置页值以及 `Backup Ready` 保持
+- OTA 前后 `MovingThreshold`、ID、模式等配置页值、`Backup Ready` 和
+  出厂校准记录保持
 
 ## 7. 编译、首次安装和日常升级
 

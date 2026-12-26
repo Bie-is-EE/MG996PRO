@@ -24,10 +24,17 @@
 #define DXL_INST_FACTORY_RESET   0x06
 #define DXL_INST_REBOOT          0x08
 #define DXL_INST_CONTROL_TABLE_BACKUP 0x20
+#define DXL_INST_MG_FACTORY_CAL  0x60
 #define DXL_INST_SYNC_READ       0x82
 #define DXL_INST_SYNC_WRITE      0x83
 #define DXL_INST_BULK_READ       0x92
 #define DXL_INST_BULK_WRITE      0x93
+
+/* MG996Pro 出厂校准扩展指令(0x60)的子命令 */
+#define DXL_MGCAL_GET            0x01
+#define DXL_MGCAL_RUN            0x02
+#define DXL_MGCAL_CLEAR          0x03
+#define DXL_MGCAL_FLAG_INVERT    0x01
 
 /* 广播 ID */
 #define DXL_BROADCAST_ID         0xFE

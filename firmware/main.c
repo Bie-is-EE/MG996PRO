@@ -18,6 +18,7 @@
 
 #include "debug.h"
 #include "sensor.h"
+#include "mg_cal.h"
 #include "motor.h"
 #include "stream.h"
 #include "app_config.h"
@@ -386,6 +387,7 @@ int main(void)
 #endif
     tim2_init_1khz();
     sens_temp_init();
+    (void)mg_cal_init();                 /* 先加载出厂校准，再启动电流/位置环 */
     sens_cur_init();
     ctrl_init();
 
