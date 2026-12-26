@@ -5,7 +5,7 @@
 
 测试脚本：[`ct_test.py`](ct_test.py)
 
-本机最终回归：**371 PASS / 0 FAIL / 6 SKIP**（含 B2 组 31 项）。
+本机最终回归：**375 PASS / 0 FAIL / 6 SKIP**（含 B2 组 31 项及 U9 重启回归）。
 
 ## 1. 环境与前提
 
@@ -58,7 +58,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | Q | Status Return Level(68)=0/1/2 | 0: PING 回；1: PING/READ 回、WRITE 不回；2: 全回 |
 | R | Bus Watchdog(98) | 超时后 Torque 掉电、Goal 写入返回 DATA_RANGE，写 0 清除 |
 | T | 常规可写 EEPROM 项逐项写→读→恢复（ID/Baud/Secondary/Startup/OpMode 由 S/U 单独测；含保护阈值寄存器，不触发保护） | 读回等于写入；不触发保护 |
-| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能）、LED、StartupConfig | 各项实际行为符合代码语义 |
+| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能及重启保持）、LED、StartupConfig | 各项实际行为符合代码语义 |
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
 | X | 自定义 RAM 参数 | 148~155 字节参数、156~161 电流环 16 位参数默认值/写读回/夹紧；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
@@ -80,7 +80,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 7 | ID | B/S | 改为 2 后旧 ID 不应答，再恢复 1 |
 | 8 | Baud Rate | B/S | 3(1 Mbps) 与 6(4 Mbps) 实际切换并恢复 |
 | 9 | Return Delay Time | B/T | 寄存器读写；响应时延未单独计时 |
-| 10 | Drive Mode | B/T/U | bit0: 0/1 相同显示目标 +512 时原始编码器位移方向相反；bit3 在电流/速度/PWM 模式写 Goal 自动使能实测 |
+| 10 | Drive Mode | B/T/U | bit0: 0/1 相同显示目标 +512 时原始编码器位移方向相反；bit3 在电流/速度/PWM 模式写 Goal 自动使能实测，且 bit3 配置重启后仍生效 |
 | 11 | Operating Mode | B/E/I/J/K/U | 0/1/3/4/5/16 六种模式均测 |
 | 12 | Secondary ID | B/S | 0~252 启用，253~255 关闭；副 ID 不回状态包；副 ID 不能写 EEPROM；主 ID 优先 |
 | 13 | Protocol Type | A/T | 仅 Protocol 2.0；写入值读写通过 |
@@ -142,6 +142,9 @@ XL330 e-Manual 的 Drive Mode(10) bit3 描述为“收到给定命令时，若 T
 - 速度模式(1)：写 Goal Velocity(104) 同上；
 - PWM 模式(16)：写 Goal PWM(100) 同上；
 - 位置模式(3)：U5 已有的 Goal Position(116) 自动使能检查保留；
+- 把 PWM 模式 + DriveMode bit3=8 保存后 REBOOT，确认寄存器读回 8、上电
+  Torque=0，并且重启后写 Goal PWM 仍会自动使能（防止只恢复读回值、未恢复
+  内部 `s_drive_mode`）；
 - 每次切换模式/bit3 后等待配置落盘，排除 Flash 保存期间自动使能被延后导致的误判；
 - U9 结束恢复到位置模式、DriveMode=0、Torque=0。
 

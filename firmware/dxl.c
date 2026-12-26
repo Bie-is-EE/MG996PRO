@@ -2895,7 +2895,9 @@ static void dxl_cfg_load(void)
     s_rdt_pending = 0u;
 
     b = 0u;
-    (void)dxl_table_get(10u, &b);                    g_drive_dir = (uint8_t)(b & 1u);
+    (void)dxl_table_get(10u, &b);
+    g_drive_dir  = (uint8_t)(b & 1u);
+    s_drive_mode = b;                                /* bit3 等运行态也要恢复 */
 
     b = 3u;
     (void)dxl_table_get(DXL_ADDR_OP_MODE, &b);

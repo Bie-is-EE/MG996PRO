@@ -576,8 +576,34 @@ def test_goal_update_modes(d):
         wr(d, 10, 0, 1)
         time.sleep(0.7)
 
+    # bit3 也必须随 EEPROM 配置在重启后恢复：
+    # 重启前把 PWM 模式 + bit3=1 保存，重启后写 GoalPWM 仍应自动使能。
+    d.write(64, [0]); time.sleep(0.1)
+    wr(d, 10, 0, 1)
+    d.write(60, [0]); time.sleep(0.7)         # 确保重启不会自动使能/恢复 RAM
+    d.write(11, [16]); time.sleep(0.7)
+    d.write(64, [0]); time.sleep(0.1)
+    wr(d, 10, 8, 1)
+    time.sleep(0.7)
+    p, _ = d.xfer(frame(d.id, 0x08), 0.3)     # REBOOT
+    check("U", "DriveMode bit3 重启 REBOOT 有应答", p is not None, "")
+    time.sleep(2.5)
+    if not d.ping():
+        check("U", "DriveMode bit3 重启后在线", False, "PING 无应答")
+    else:
+        check("U", "DriveMode bit3 重启后读回 8",
+              rd(d, 10, 1) == 8, "读到 %s" % rd(d, 10, 1))
+        check("U", "DriveMode bit3 重启后初始 Torque=0",
+              rd(d, 64, 1) == 0, "读到 %s" % rd(d, 64, 1))
+        wr(d, 100, 0, 2)
+        time.sleep(0.15)
+        check("U", "DriveMode bit3 重启后写 GoalPWM 仍自动使能",
+              rd(d, 64, 1) == 1, "读到 %s" % rd(d, 64, 1))
+        d.write(64, [0]); time.sleep(0.1)
+
     # 恢复默认位置模式/方向/扭矩
     d.write(64, [0]); time.sleep(0.1)
+    wr(d, 10, 0, 1)
     d.write(11, [3]); time.sleep(0.2)
 
 def test_drive_led_startup(d):
