@@ -100,7 +100,8 @@ Startup Configuration 等会随 EEPROM 一起恢复；若 ID/Baud 改变，主�
 
 RAM 恢复在模式初始化、默认增益/Profile 复位之后、上电扭矩之前执行；恢复后重新
 下发增益、前馈、Profile 和自定义参数到控制层。与 XL330 一致，RAM 恢复只在启动
-时执行，运行中切换 Operating Mode 仍会按模式进行默认复位。
+时执行，运行中切换 Operating Mode 仍会按模式进行默认复位（其中 Current Control(0)
+的 Goal Current、PWM Control(16) 的 Goal PWM 按安全默认归零，见控制表说明）。
 
 只要 bit1 为 1 且备份有效，每次上电都会恢复备份值。修改 RAM 后若没有重新执行
 备份，重启会回到旧备份；如需停止恢复，把 bit1 清 0。

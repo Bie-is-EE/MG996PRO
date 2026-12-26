@@ -137,6 +137,8 @@
   5=Current-based Position、16=PWM
 - Goal Velocity(104) / Present Velocity(128)
 - Goal Current(102) / Present Current(126)
+- 安全默认差异：切入或上电进入 Current(0) 时 Goal Current=0，进入 PWM(16) 时
+  Goal PWM=0；其余模式 Goal Current/Goal PWM 仍按 Limit 作为限幅基准
 - **验证**：Wizard 切模式，速度模式给目标速度并读回实际速度
 
 ### 第 7 步：限幅与保护（已实现；保护动作未纳入当前自动测试）
@@ -144,6 +146,8 @@
 - Temperature Limit(31) / Max/Min Voltage Limit(32/34)
 - Shutdown(63) / Hardware Error Status(70)
 - Present Temperature(146) / Present Input Voltage(144)
+- Goal PWM/Current 写入超过对应 Limit 返回 `Data Limit`，整帧不生效；降低 Limit
+  而不写 Goal 仍允许，实际输出立即按新限值收窄
 - **验证**：Wizard 把 Current Limit 调小，观察 Goal Current 被限；读回温度和电压合理
 
 ### 第 8 步：回零与位置限位（已完成）

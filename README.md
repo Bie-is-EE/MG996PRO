@@ -275,6 +275,8 @@ V1.0 之前的原理图不在当前公开仓库中。
 
 - [tests/ct_test_plan.md](tests/ct_test_plan.md)：控制表逐项测试计划（保护动作类本轮跳过）
 - [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
+- [tests/limit_internal_test.py](tests/limit_internal_test.py)：Limit 内部控制量验证（需要 WCH-Link/OpenOCD）
+- [tests/ctrl_custom_internal_test.py](tests/ctrl_custom_internal_test.py)：自定义 RAM 参数下发验证（需要 WCH-Link/OpenOCD）
 - [tests/ota_test_plan.md](tests/ota_test_plan.md)：Bootloader/TTL OTA 测试计划
 - [tests/flash_ui_test_plan.md](tests/flash_ui_test_plan.md)：烧录/DXL 浏览器上位机测试计划
 - [scripts/bus-echo-test.py](scripts/bus-echo-test.py)：TTL 总线回环测试
@@ -295,7 +297,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 - 正式版 OTA 为单 App 槽，没有 A/B 自动回退；Bootloader 只能通过 WCH-Link 更新
 - 正式版 OTA 的 Bootloader 固定为 1 Mbps、无 ID 寻址；Debug 不参与 OTA
 - 调试版串口遥测看不到 20 kHz PWM 纹波；需要波形细节时使用突发采集
-- Dynamixel 从站实现了 XL330-M288 控制表的寄存器地址，但部分功能语义简化或未实现（如 Drive Mode bit2、Control Table Backup、Fast Sync/Bulk Read、电气冲击检测等），不等同于官方完整固件；详见 [MG996Pro 控制表](docs/MG996Pro_control_table.md) 的“未实现 / 简化功能”
+- Dynamixel 从站实现了 XL330-M288 控制表的寄存器地址，但部分功能语义简化或未实现（如 Drive Mode bit2、Fast Sync/Bulk Read、电气冲击检测等），不等同于官方完整固件；详见 [MG996Pro 控制表](docs/MG996Pro_control_table.md) 的“未实现 / 简化功能”
 - MG996Pro调试支持 Linux / Windows（Windows 可打包成 exe），但只支持调试版固件；正式版固件不提供其所需的遥测
 - 自动化测试依赖实机和人工接线，没有完整的硬件在环 CI
 
@@ -308,6 +310,7 @@ V1.0 之前的原理图不在当前公开仓库中。
 | [docs/host_ui.md](docs/host_ui.md) | MG996Pro调试串口时序、遥测帧格式与 HTTP 接口 |
 | [host_ui/README.md](host_ui/README.md) | MG996Pro调试功能与使用说明 |
 | [docs/MG996Pro_control_table.md](docs/MG996Pro_control_table.md) | MG996Pro 控制表、与 XL330-M288 的差异及未实现功能 |
+| [docs/CONTROL_TABLE_BACKUP.md](docs/CONTROL_TABLE_BACKUP.md) | 控制表备份、RAM 恢复、Factory Reset 与 Bootloader 兼容说明 |
 | [docs/DYNAMIXEL_PLAN.md](docs/DYNAMIXEL_PLAN.md) | Dynamixel 2.0 从站实现状态与分步计划 |
 | [docs/OTA.md](docs/OTA.md) | Bootloader 布局、App 描述页、TTL OTA 协议与恢复流程 |
 | [flash_ui/README.md](flash_ui/README.md) | 烧录/DXL 浏览器上位机功能与使用说明 |

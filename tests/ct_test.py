@@ -1565,8 +1565,8 @@ def main():
 
     print("\n=== J 电流模式 ===")
     d.write(11, [0]); time.sleep(0.2)
-    # 切到电流模式时 Goal Current 会复位为 Current Limit。扭矩仍关闭时
-    # 不应因为命令值等于限值而提前累计过载，否则后面使能会被 OL 拒绝。
+    # 切到电流模式时 Goal Current 现在安全默认为 0。这里确认只切入模式、
+    # 尚未写电流目标且扭矩关闭时，不会提前累计过载导致后续使能被拒绝。
     time.sleep(1.2)
     hw = d.read(70, 1)
     check("J", "电流模式 Torque=0 1.4s 不误报 OL",

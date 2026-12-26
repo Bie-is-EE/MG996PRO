@@ -153,7 +153,7 @@ XL330-M288 的控制表进行调试。
 | `Current Limit(38)` | 用于 Torque Control 和 Current-based Position Control 的电流限值 | Torque 模式(0)的 Goal Current 不超过 Current Limit；Current-based Position(5)的电流上限为 `min(abs(Goal Current), Current Limit)`；速度/位置/PWM 模式继续作为电流上限 |
 | `Velocity Limit(44)` | 速度模式 `Goal Velocity(104)` 的上限 | 除速度模式限幅外，还换算为位置环输出速度上限 |
 | 增益寄存器 `76/78/80/82/84/88/90` | 各寄存器使用的内部标度不同 | 统一按 `raw / 100` 映射到内部控制增益；相同数值不代表与 XL330 有相同响应 |
-| 模式切换 | Goal PWM/Current 回到 Limit，Profile Velocity/Acceleration 清零，增益按模式复位，Goal Velocity 不复位 | 进入 Current Control(0)/PWM Control(16) 时直接输出目标安全归零（Goal Current/Goal PWM=0）；其余模式仍以对应 Limit 作为限幅基准；Profile 清零、增益复位，Goal Velocity 不复位 |
+| 模式切换 | Goal PWM/Current 回到 Limit，Profile Velocity/Acceleration 清零，增益按模式复位，Goal Velocity 不复位 | 进入 Current Control(0) 时 Goal Current=0；进入 PWM Control(16) 时 Goal PWM=0；另一项仍保留对应 Limit 作为限幅基准。其余模式 Goal Current/Goal PWM 仍以 Limit 为基准；Profile 清零、增益复位，Goal Velocity 不复位 |
 | Drive Mode(10) bit3 `Torque On by Goal Update` | XL330：Torque Enable=0 时收到 Goal 指令会将其置 1 并执行；手册没有把 Goal 限定为 Goal Position | 任一 Goal Value（Goal PWM/Current/Velocity/Position）写入生效即触发，与 Operating Mode 无关；若配置正在落盘，自动使能会延后到落盘结束 |
 
 > MG996Pro 额外把 `Velocity Limit(44)` 换算成 rpm 后作为位置环输出速度上限
@@ -162,8 +162,9 @@ XL330-M288 的控制表进行调试。
 
 > **直接输出模式安全默认**：XL330 手册写的是切模式时 Goal PWM/Goal Current
 > 复位到 Limit。MG996Pro 有意对 Current Control Mode(0) 和 PWM Control Mode(16)
-> 偏离这条规则：切入或上电进入这两个模式时，Goal Current/Goal PWM 默认置 0，
-> 避免主机还没给目标、一使能扭矩就满电流/PWM 输出；主机需要随后写入目标。
+> 偏离这条规则：切入或上电进入 Current Control(0) 时 Goal Current 默认置 0，
+> 进入 PWM Control(16) 时 Goal PWM 默认置 0；另一项仍保留对应 Limit 作为限幅。
+> 这样可避免主机还没给直接目标、一使能扭矩就满电流/PWM 输出；主机需要随后写入目标。
 > 其他模式中的 Goal Current/Goal PWM 是限幅值而非直接目标，仍按 Limit 复位。
 >
 > 速度控制模式的有效给定同样受 `Velocity Limit(44)` 限制：ROBOTIS

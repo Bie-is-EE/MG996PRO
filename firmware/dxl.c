@@ -371,7 +371,7 @@ void dxl_init(void)
 
     /* 注意顺序: dxl_reset_goal_limits() 内部依赖 s_op_mode(决定用
      * Goal Current 还是 Current Limit 作限幅), 必须在恢复模式之后调用。 */
-    dxl_reset_goal_limits();             /* Goal Current/PWM 初始化为 Limit 值 */
+    dxl_reset_goal_limits();             /* 初始化模式对应的安全 Goal 默认值 */
 
     /* Startup Configuration(60) bit1: 在模式默认值和增益复位之后、
      * 上电扭矩之前恢复备份 RAM（官方 RAM 项 + 自定义参数）。 */
