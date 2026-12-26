@@ -385,9 +385,8 @@ void dxl_init(void)
      * 恢复 RAM，不能顺带把扭矩打开。 */
     if((s_startup_cfg & 0x01u) != 0u)
     {
-        /* 【安全】非位置类模式(PWM/速度/电流)不能直接使能:
-         * dxl_reset_goal_limits() 刚把 Goal PWM 设成 PWM Limit(885=100%)、
-         * Goal Current 设成 Current Limit(2200mA), 一使能就会满输出猛冲。
+        /* 【安全】非位置类模式上电自动使能前，仍把可能保留的直接目标
+         * (速度/PWM/电流)清零，避免一使能就产生运动。
          * 位置类模式(3/4/5)则安全 —— 目标已对齐当前位置。 */
         dxl_safe_startup_goals();   /* 内部只对非位置模式生效 */
         ctrl_pos_set_ref(ctrl_pos_fb());
@@ -3154,31 +3153,40 @@ static int32_t dxl_eff_cur_limit(void)
     return dxl_current_limit_code();
 }
 
-/* 把 Goal Current(102) / Goal PWM(100) 复位到对应的 EEPROM 限值,
- * 并应用到控制层。切换 Operating Mode 时以及上电时调用。
- * Dynamixel 的行为: Limit 是"基准值", Goal 是"当前生效值",
- * 换模式就把 Goal 拉回基准。
- * 按 XL330 手册: 切模式时只有 Goal PWM/Goal Current 复位到对应 Limit;
- * Goal Velocity(104) 不复位, 且只在速度模式使用, 不作为位置模式的限速. */
+/* 切换 Operating Mode 时以及上电时，给 Goal Current/Goal PWM 设置默认值。
+ *
+ * XL330 手册写的是把所有模式的 Goal PWM/Current 都复位到 Limit。但
+ * Current Control(0) 的 Goal Current 是直接电流给定，PWM Control(16)
+ * 的 Goal PWM 是直接占空比给定；若默认给到 Limit，切模式后一使能就会
+ * 满输出。因此这里对两个“直接输出模式”使用安全值 0：
+ *   mode 0  -> Goal Current = 0，Goal PWM 仍保留 PWM Limit 作为输出上限
+ *   mode 16 -> Goal PWM = 0，Goal Current 仍保留 Current Limit 作为限幅
+ * 其他模式里的 Goal PWM/Current 只是限幅基准，仍复位到对应 Limit。
+ * Goal Velocity(104) 保持不复位。 */
 static void dxl_reset_goal_limits(void)
 {
     int32_t ilim = ct_read_le(38u, 2u);     /* Current Limit(38) */
     int32_t plim = ct_read_le(36u, 2u);     /* PWM Limit(36) */
+    int32_t gcur;
+    int32_t gpwm;
 
     if(ilim < 0)    { ilim = 0; }
     if(ilim > 2500) { ilim = 2500; }
     if(plim < 0)    { plim = 0; }
     if(plim > 885)  { plim = 885; }
 
-    s_ct_ovr[102] = (uint8_t)((uint16_t)ilim & 0xFFu);
-    s_ct_ovr[103] = (uint8_t)((uint16_t)ilim >> 8);
+    gcur = (s_op_mode == 0u) ? 0 : ilim;
+    gpwm = (s_op_mode == 16u) ? 0 : plim;
+
+    s_ct_ovr[102] = (uint8_t)((uint16_t)gcur & 0xFFu);
+    s_ct_ovr[103] = (uint8_t)((uint16_t)gcur >> 8);
     ct_mark(102u); ct_mark(103u);
 
-    s_ct_ovr[100] = (uint8_t)((uint16_t)plim & 0xFFu);
-    s_ct_ovr[101] = (uint8_t)((uint16_t)plim >> 8);
+    s_ct_ovr[100] = (uint8_t)((uint16_t)gpwm & 0xFFu);
+    s_ct_ovr[101] = (uint8_t)((uint16_t)gpwm >> 8);
     ct_mark(100u); ct_mark(101u);
 
-    if(s_op_mode == 0u) { ctrl_set_ref_ma((int16_t)ilim); }
+    if(s_op_mode == 0u) { ctrl_set_ref_ma(0); }
     ctrl_vel_set_imax((uint16_t)dxl_eff_cur_limit());
     ctrl_set_limit((uint16_t)((plim * 1000) / 885));   /* 885 -> 1000permil */
     /* 【必须同步 PWM 模式的输出状态】
@@ -3186,7 +3194,7 @@ static void dxl_reset_goal_limits(void)
      * 开机/切模式时这里是直接写覆盖表的, 不调 ctrl_set_duty() 的话
      * s_goal_duty 会停在 0 —— 表现: 保存成 PWM 模式后重启, Op Mode 读回
      * 16、Goal PWM 读回 885, 但使能后 Present PWM = 0 完全没输出。 */
-    ctrl_set_duty((int16_t)((plim * 1000) / 885));
+    ctrl_set_duty((int16_t)((gpwm * 1000) / 885));
 
     /* Velocity Limit(44): 单位 0.229 rpm, 作为位置环输出速度的上限。
      * 它同样是 EEPROM 基准, 换模式时生效。转换成 rpm:

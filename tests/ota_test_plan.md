@@ -18,7 +18,8 @@ export MG996PRO_PORT=/dev/serial/by-id/...
 python3 tests/ct_test.py
 ```
 
-要求 394 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过），证明 App 重定位到
+要求 405 PASS / 0 FAIL / 6 SKIP（保护动作类仍跳过；若母线不在 6.0~7.0 V，
+Y3 会跳过，对应 400 PASS / 7 SKIP），证明 App 重定位到
 `0x2100` 后全部控制、DXL、配置日志和重启流程正常。
 
 说明：`Firmware Version(6)` 直接来自 `firmware/fw_version.h` 的编译常量；
@@ -65,7 +66,7 @@ python3 scripts/ota.py \
 - App 应答 DXL 触发 err=0
 - 工具固定以 1 Mbps 连接，不再尝试 4 Mbps
 - Bootloader HELLO protocol=2、版本 `0x0105`、app_valid=1（App 有效、由触发进入）
-- 镜像为普通 Release .bin（当前 41,476 B，无尾部元数据）
+- 镜像为普通 Release .bin（当前 41,504 B，无尾部元数据）
 - 发送 163 页完成
 - 设备自动重启，DXL PING/READ 正常，Torque=0
 - DXL `Firmware Version(6)` 等于 `MG_FW_VERSION`（当前为 2；PING 里的固件字节一致）
@@ -131,7 +132,8 @@ python3 scripts/ota.py \
 - 反汇编确认 Bootloader 跳到 0x2100 前调用 `USART_DeInit`/`DMA_DeInit`/`TIM_DeInit`
   并清 NVIC；App `main` 开头包含同一组复位调用。
 
-本机实测：全量回归 394 PASS；Bootloader/App 反汇编路径确认包含上述清理。
+本机实测：全量回归 400 PASS / 0 FAIL / 7 SKIP（Y3 因母线 7.4 V 跳过）；
+Bootloader/App 反汇编路径确认包含上述清理。
 
 ## 中断/掉电恢复
 

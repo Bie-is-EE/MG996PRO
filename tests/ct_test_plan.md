@@ -5,7 +5,9 @@
 
 测试脚本：[`ct_test.py`](ct_test.py)
 
-本机最终回归：**394 PASS / 0 FAIL / 6 SKIP**（含 B2 组 31 项、U9 重启回归及 U10 Limit 严格校验）。
+本机最终回归：**400 PASS / 0 FAIL / 7 SKIP**。唯一额外跳过项为 Y3（当时母线
+7.4 V，不在 6.0~7.0 V 测试窗口）；Y3 执行时对应 **405 PASS / 0 FAIL / 6 SKIP**。
+统计含 B2 备份、U9 重启回归、U10 Limit 严格校验及 U11 安全默认目标。
 
 ## 1. 环境与前提
 
@@ -58,7 +60,7 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | Q | Status Return Level(68)=0/1/2 | 0: PING 回；1: PING/READ 回、WRITE 不回；2: 全回 |
 | R | Bus Watchdog(98) | 超时后 Torque 掉电、Goal 写入返回 DATA_RANGE，写 0 清除 |
 | T | 常规可写 EEPROM 项逐项写→读→恢复（ID/Baud/Secondary/Startup/OpMode 由 S/U 单独测；含保护阈值寄存器，不触发保护） | 读回等于写入；不触发保护 |
-| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能及重启保持）、Goal PWM/Current 严格 Limit、LED、StartupConfig | 各项实际行为符合代码语义 |
+| U | 高级功能：位置限位、HomingOffset、Profile/轨迹、MovingThreshold、Velocity Limit（位置环 + 速度模式钳位）、OpMode 4/5（各跨两圈 +8192）、DriveMode bit0 方向反转（原始编码器）、DriveMode bit3（电流/速度/PWM Goal 自动使能及重启保持）、Goal PWM/Current 严格 Limit、Current/PWM 模式安全默认目标、LED、StartupConfig | 各项实际行为符合代码语义 |
   | S | ID/Secondary ID/Baud Rate | ID 修改/恢复；副 ID 不回状态包、不能写 EEPROM、253~255 关闭、主 ID 优先；1 Mbps↔4 Mbps 恢复通信 |
   | W | 配置保存/重启保持 | 连续修改 MovingThreshold 并读回；保存期间 PING 不被阻塞；REBOOT 后保留最新配置 |
 | X | 自定义 RAM 参数 | 148~155 字节参数、156~161 电流环 16 位参数默认值/写读回/夹紧；165~166 只读角度；167 OTA 地址只读 0；旧诊断区不可用 |
@@ -110,8 +112,8 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 | 88/89 | Feedforward 2nd | B/D | 写 10 读回，恢复 0 |
 | 90/91 | Feedforward 1st | B/D | 写 20 读回，恢复 0 |
 | 98 | Bus Watchdog | B/R | 超时停扭矩、写 0 清除 |
-| 100/101 | Goal PWM | B/D/K/U/U10 | 写 300/读回；PWM 模式正负输出；bit3 自动使能；超过 PWM Limit 返回 Data Limit |
-| 102/103 | Goal Current | B/D/J/U/U10 | 电流模式给定；模式 5 作电流限幅；bit3 自动使能；超过 Current Limit 返回 Data Limit |
+| 100/101 | Goal PWM | B/D/K/U/U10/U11 | 写 300/读回；PWM 模式正负输出；bit3 自动使能；超过 PWM Limit 返回 Data Limit；切入 PWM 模式默认 0 |
+| 102/103 | Goal Current | B/D/J/U/U10/U11 | 电流模式给定；模式 5 作电流限幅；bit3 自动使能；超过 Current Limit 返回 Data Limit；切入 Current 模式默认 0 |
 | 104–107 | Goal Velocity | B/D/I/U | 速度模式给定；bit3 自动使能 |
 | 108–111 | Profile Acceleration | B/D/U | 写入后轨迹运动 |
 | 112–115 | Profile Velocity | B/D/U | 写入后轨迹运动 |
@@ -158,7 +160,7 @@ XL330 e-Manual 的 Drive Mode(10) bit3 描述为“收到给定命令时，若 T
 - PWM Limit 从 885 降到 300 后，已有 `Goal PWM=800` 的寄存器读回仍为 800，
   但 `Present PWM` 被限制到约 300（实际输出已收窄）；
 - 降 Limit 后再写 `Goal PWM=801` 返回 `DATA_LIMIT`；
-- `Current Limit=500` 时写 `Goal Current=600/401` 返回 `DATA_LIMIT`，不改变原值；
+- `Current Limit=500` 时写 `Goal Current=600/501` 返回 `DATA_LIMIT`，不改变原值；
 - 每个 Limit 写入后恢复默认值，测试结束保持 Torque=0。
 
 mode 0/5 的内部控制量由 `tests/limit_internal_test.py` 另外验证：
@@ -168,6 +170,18 @@ mode 0/5 的内部控制量由 `tests/limit_internal_test.py` 另外验证：
 - mode 5：`Goal Current=600`、`Current Limit` 从 1000 降到 400 时，
   `s_vimax` 从 600 收到 400；抬回 1000 后回到 600；
 - PWM 模式：Limit 885/300 时内部 `s_limit` / `s_goal_duty` 分别为 903/338。
+
+### U11 Current/PWM 直接输出模式安全默认目标
+
+为避免切到直接输出模式后尚未给目标就满输出，本工程有意偏离 XL330
+“Goal PWM/Current 复位到 Limit”的行为：
+
+- Current Control(0)：切入后 `Goal Current=0`，使能扭矩后 `Present Current`
+  接近 0；以 Current 模式重启后仍为 0；
+- PWM Control(16)：切入后 `Goal PWM=0`，使能扭矩后 `Present PWM=0`；
+  以 PWM 模式重启后仍为 0；
+- 其他模式中的 Goal Current/Goal PWM 仍是限幅基准，保持 Limit；
+- U11 结束时恢复位置模式、DriveMode=0、Torque=0。
 
 ### W 配置追加日志测试
 

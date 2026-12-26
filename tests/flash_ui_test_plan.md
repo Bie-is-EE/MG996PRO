@@ -88,5 +88,6 @@ export MG996PRO_PORT=/dev/serial/by-id/...
 python3 tests/ct_test.py
 ```
 
-测试要求 **394 PASS / 0 FAIL / 6 SKIP**；组 A 的 Firmware Version 检查应与
+测试要求 **405 PASS / 0 FAIL / 6 SKIP**（母线不在 6.0~7.0 V 时 Y3 跳过，
+对应 400 PASS / 7 SKIP）；组 A 的 Firmware Version 检查应与
 `firmware/fw_version.h` 的编译常量一致，广播 PING 里的固件字节也应一致。

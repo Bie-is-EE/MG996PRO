@@ -622,12 +622,15 @@ def test_goal_limit_guards(d):
           "读到 %s" % rd(d, 36, 2))
     time.sleep(0.7)
 
-    d.write(11, [16]); time.sleep(0.7)       # 切模式会把 Goal 复位到当前 Limit
+    d.write(11, [16]); time.sleep(0.7)       # 进入 PWM 模式应默认输出 0
     d.write(64, [0]); time.sleep(0.1)
-    check("U", "U10 PWM 模式 GoalPWM 初始化=300",
-          rd(d, 100, 2) == 300, "读到 %s" % rd(d, 100, 2))
+    check("U", "U10 PWM 模式 GoalPWM 安全初始化=0",
+          rd(d, 100, 2) == 0, "读到 %s" % rd(d, 100, 2))
 
     # 超出 PWM Limit 的单寄存器写入必须返回 DATA_LIMIT(6)，且不改变原值。
+    e = wr(d, 100, 300, 2)
+    check("U", "U10 GoalPWM=300 等于 PWMLimit 可写",
+          e == 0 and rd(d, 100, 2) == 300, "err=%s" % e)
     e = wr(d, 100, 301, 2)
     check("U", "U10 GoalPWM=301 > PWMLimit=300 返回 DATA_LIMIT",
           e == 6, "err=%s" % e)
@@ -691,6 +694,58 @@ def test_goal_limit_guards(d):
           "err=%s 读到=%s" % (e, rd(d, 102, 2)))
 
     wr(d, 38, 2200, 2); time.sleep(0.7)
+    d.write(11, [3]); time.sleep(0.7)
+    d.write(64, [0]); time.sleep(0.1)
+    wr(d, 10, 0, 1); time.sleep(0.2)
+
+def test_mode_safe_defaults(d):
+    """U11: 进入 Current/PWM 直接输出模式时，Goal 目标默认必须为 0。"""
+    print("\n=== U11 直接输出模式安全默认目标 ===")
+    d.write(64, [0]); time.sleep(0.1)
+    d.write(11, [3]); time.sleep(0.7)
+    wr(d, 10, 0, 1); time.sleep(0.7)
+    d.write(60, [0]); time.sleep(0.7)         # 禁止上电自动使能/恢复 RAM
+
+    # Current Control Mode(0): GoalCurrent 默认 0，使能不应有最大电流输出。
+    d.write(11, [0]); time.sleep(0.7)
+    d.write(64, [0]); time.sleep(0.1)
+    check("U", "U11 切入 Current 模式后 GoalCurrent=0",
+          rd(d, 102, 2) == 0, "读到 %s" % rd(d, 102, 2))
+    d.write(64, [1]); time.sleep(0.25)
+    cur = rd(d, 126, 2, signed=True)
+    check("U", "U11 Current 模式使能且未给目标时电流接近 0",
+          cur is not None and abs(cur) <= 100, "PresentCurrent=%s" % cur)
+    d.write(64, [0]); time.sleep(0.1)
+
+    # 以保存的 Current 模式重启，启动默认仍应为 0。
+    p, _ = d.xfer(frame(d.id, 0x08), 0.3)
+    check("U", "U11 Current 模式 REBOOT 有应答", p is not None, "")
+    time.sleep(2.5)
+    check("U", "U11 Current 模式重启后在线", d.ping(), "")
+    check("U", "U11 重启后仍为 Current 模式且 GoalCurrent=0",
+          rd(d, 11, 1) == 0 and rd(d, 102, 2) == 0,
+          "mode=%s gc=%s" % (rd(d, 11, 1), rd(d, 102, 2)))
+
+    # PWM Control Mode(16): GoalPWM 默认 0，使能不应有占空比输出。
+    d.write(11, [16]); time.sleep(0.7)
+    d.write(64, [0]); time.sleep(0.1)
+    check("U", "U11 切入 PWM 模式后 GoalPWM=0",
+          rd(d, 100, 2) == 0, "读到 %s" % rd(d, 100, 2))
+    d.write(64, [1]); time.sleep(0.25)
+    pwm = rd(d, 124, 2, signed=True)
+    check("U", "U11 PWM 模式使能且未给目标时输出为 0",
+          pwm is not None and abs(pwm) <= 2, "PresentPWM=%s" % pwm)
+    d.write(64, [0]); time.sleep(0.1)
+
+    p, _ = d.xfer(frame(d.id, 0x08), 0.3)
+    check("U", "U11 PWM 模式 REBOOT 有应答", p is not None, "")
+    time.sleep(2.5)
+    check("U", "U11 PWM 模式重启后在线", d.ping(), "")
+    check("U", "U11 重启后仍为 PWM 模式且 GoalPWM=0",
+          rd(d, 11, 1) == 16 and rd(d, 100, 2) == 0,
+          "mode=%s gp=%s" % (rd(d, 11, 1), rd(d, 100, 2)))
+
+    # 恢复默认位置模式/方向/扭矩
     d.write(11, [3]); time.sleep(0.7)
     d.write(64, [0]); time.sleep(0.1)
     wr(d, 10, 0, 1); time.sleep(0.2)
@@ -1794,6 +1849,7 @@ def main():
     test_drive_led_startup(d)
     test_goal_update_modes(d)
     test_goal_limit_guards(d)
+    test_mode_safe_defaults(d)
     test_drive_direction(d)
     test_flash_log(d)
     test_identity(d)
