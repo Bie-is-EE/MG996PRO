@@ -221,7 +221,14 @@ make -C firmware MODE=release
 
 合并 HEX 默认使用代码 Flash 的 0-based 地址（0x0000/0x2000/0x2100），
 与 WCH 工具链和 OpenOCD 的 flash bank 一致；WCH-LinkUtility 的 Program Address
-设为 `0x08000000`。版本号在 `firmware/fw_version.h` 中修改后重新编译；
+设为 `0x08000000`。生成的 HEX 是**单一连续地址段**（Bootloader 与描述页之间的
+空洞按 CH32V20x 擦除态 `0xE339E339` 填充），并使用 **CRLF 行尾**。
+WCH-LinkUtility 对 LF-only HEX 可能提前停止解析，出现 Verify 通过但实际只烧录
+了部分地址的情况；因此不要手工把行尾改成 LF。需要旧的两段稀疏格式时可用
+`mk_combined_hex.py --sparse`。
+OpenOCD 按标准 Intel HEX 解析 CRLF；该行尾修改和空洞填充不影响
+`scripts/debug.sh` 的烧录命令与结果。
+版本号在 `firmware/fw_version.h` 中修改后重新编译；
 描述页和合并 HEX 不保存、也不需要覆盖版本号。
 
 首次安装（会擦除部分或全部 Flash，备份页/配置页可能丢失）：

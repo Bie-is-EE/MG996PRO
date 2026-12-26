@@ -46,10 +46,15 @@ scripts/debug.sh flash firmware/build/release/bootloader_plus_release.hex
 
 - 一次烧录后可正常进入 Release App，DXL PING/READ 正常
 - 文件包含 0x0000 的 Bootloader、0x2000 的描述页和 0x2100 的 App
+- 文件为单段连续地址段，行尾 CRLF（与 objcopy/WCH 工具链产物一致）
 - 描述页 `header_version=2`，不包含 `app_version` 字段
 - 描述页的 app CRC32 与 `firmware_release.bin` 一致
 - 描述页 header CRC32 校验通过
 - 不包含 0x0800E000 备份页、0x0800F000 配置页；整片烧录后配置和备份可能丢失
+
+WCH-LinkUtility 烧录时：Program Address 填 `0x08000000`，勾选
+`Erase All + Program + Verify + Reset and Run`。必须使用构建生成的 CRLF 行尾
+HEX；LF-only 文件可能被打断解析，虽然 Verify 显示通过，但只烧录了部分地址。
 
 本机 OpenOCD 实测通过。
 
