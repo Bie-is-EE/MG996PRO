@@ -118,6 +118,11 @@ void traj_start(float start_deg, float goal_deg)
 
 uint8_t traj_moving(void) { return s_run; }
 void    traj_cancel(void) { s_run = 0u; s_v = 0.0f; s_a = 0.0f; }
+void    traj_shift(float delta_deg)
+{
+    s_pos += delta_deg;
+    s_gl  += delta_deg;
+}
 
 float traj_time_total(void) { return 0.0f; }   /* 保留接口 */
 float traj_time_acc(void)   { return 0.0f; }

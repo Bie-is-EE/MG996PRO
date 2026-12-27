@@ -798,6 +798,11 @@ void ctrl_psweep_poll(void)
 
 void  ctrl_pos_set_ref(float deg)
 {
+    /* 直接设定位置参考时, 旧 Profile 轨迹不能继续覆盖新目标。
+     * 否则 Torque=0 时先启动过轨迹、再以 Profile=0 写 Goal 时,
+     * 下一控制拍仍会按旧 s_gl 运行。 */
+    traj_cancel();
+
     /* 大幅换目标时清掉积分历史: 上一个大行程积累的积分对新目标没有意义。
      * 但拖动滑动条时参考在连续变化, 此时绝不能清 —— 快速拖动时每个 20ms
      * 的增量就超过 5 度, 积分器会被反复清零, 环路退化成纯 PD,
@@ -812,8 +817,18 @@ void  ctrl_pos_set_ref(float deg)
 }
 float ctrl_pos_ref(void)           { return s_pref; }
 void  ctrl_pos_set_multiturn(uint8_t on) { s_multiturn = on ? 1u : 0u; }
-/* 连续位置重基准后, 把位置环目标也偏移同样的角度, 保持目标不变。 */
-void  ctrl_pos_shift_ref(float d_deg) { s_pref += d_deg; }
+/* 连续位置重基准后, 把位置环目标也偏移同样的角度, 保持目标不变。
+ * 重基准发生时已有 Profile 轨迹正在运行的话, 轨迹规划器内部的
+ * s_pos/s_gl 也必须一起平移, 否则目标仍停在旧的多圈坐标里。
+ * s_pref_last 同步平移, 避免下一拍的数值微分出现人为尖峰。 */
+void  ctrl_pos_shift_ref(float d_deg)
+{
+    __disable_irq();
+    s_pref      += d_deg;
+    s_pref_last += d_deg;
+    traj_shift(d_deg);
+    __enable_irq();
+}
 
 /* ---- 轨迹规划接口(对应 XL330 的 Goal Position / Profile Vel / Profile Acc) ---- */
 void  ctrl_pos_goto(float deg)

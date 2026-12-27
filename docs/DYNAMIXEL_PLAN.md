@@ -162,7 +162,8 @@
   修复列表序号错峰、Bulk Read 条目偏移和广播 PING 冲突，详见
   [tests/multi_device_test_plan.md](../tests/multi_device_test_plan.md)。
 - 同日 ID1 校准后用 Sync Write 完成两台 +100 counts 的位置同步往返；
-  位置模式轨迹/重基准预检边界和测试顺序记录在上述测试计划中。
+  后续修复了 Profile 轨迹跨多圈重基准和直接 Goal 未取消旧轨迹的边界，
+  修复与回归记录在上述测试计划中。
 
 ### 第 10 步：少用指令与剩余寄存器（已完成）
 - REG_WRITE(0x04) / ACTION(0x05)

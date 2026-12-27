@@ -194,6 +194,21 @@ mode 0/5 的内部控制量由 `tests/limit_internal_test.py` 另外验证：
 - 其他模式中的 Goal Current/Goal PWM 仍是限幅基准，保持 Limit；
 - U11 结束时恢复位置模式、DriveMode=0、Torque=0。
 
+### U12 Profile 轨迹切换 / 多圈重基准边界
+
+这组不是常规控制表读写，重点是位置参考坐标的一致性：
+
+- Profile 轨迹正在运行时，写 `Profile Velocity=0` 并写新的 `Goal Position`，
+  旧轨迹必须被取消，直接目标立即生效；不能继续跑旧 `s_gl`。
+- `Position Control Mode(3)` 下 Torque=0 时，让转轴跨过编码器 `0/4096`
+  边界（例如手动跨圈），然后设置 Profile Velocity/Goal 再使能 Torque：
+  重基准后的轨迹当前位置和目标必须一起平移，不能因目标留在旧多圈坐标而
+  产生整圈错误差。
+- 该跨圈项需要机械可自由转动、Torque=0 且低速/限幅安全测试；当前不在
+  `ct_test.py` 自动脚本内。直接目标取消已实测，完整跨圈组合及未复现说明
+  见 [multi_device_test_plan.md](multi_device_test_plan.md) 的
+  “Profile 轨迹 / 多圈重基准修复”一节。
+
 ### W 配置追加日志测试
 
 - 旧配置诊断寄存器已回收，不再依赖内部槽位/序号观察日志

@@ -8,7 +8,7 @@
 - 日期：2026-12-27
 - 串口：`/dev/ttyACM0`（CH343，4 Mbps）
 - 设备：ID1、ID2（ID 唯一）
-- 固件：Release `43,376 B`，CRC32 `0xCF97DC71`，Bootloader `0x0105`
+- 固件：当前 Release `43,480 B`，CRC32 `0x8A9AFDBB`，Bootloader `0x0105`
 - PING/Model：Model Number `1200`，Firmware Version `2`
 - 协议测试时状态（当时 ID1 尚未校准）：
   - ID1：Operating Mode `3`，Torque `0`，校准无效，Backup Ready `0`，Present Position `826`
@@ -16,8 +16,9 @@
   - 两台 LED `0`、Indirect Address 1 原始值 `224`
 - 运动测试时校准：ID1 校准有效、`invert=0`（低电流方向测试确认方向正常）；
   ID2 校准有效、`invert=1`
-- 运动测试结束状态：ID1 mode `3` / Torque `0` / Goal `826` / Position `810`；
-  ID2 mode `0` / Torque `0` / Goal `0` / Position `249`；两台 Backup Ready `0`
+- 当前（轨迹修复和回归后）状态：ID1 mode `3` / Torque `0` / Goal `2895` /
+  Position `2933`；ID2 mode `3` / Torque `0` / Goal `2559` / Position `2560`；
+  两台校准有效、Backup Ready `0`
 
 ## 自动测试
 
@@ -32,7 +33,8 @@ MG996PRO_PORT=/dev/ttyACM0 python3 tests/multi_device_test.py
 MG996PRO_PORT=/dev/ttyACM0 python3 tests/multi_device_test.py --ids 1,2
 ```
 
-两种运行方式本机均为 **18 PASS / 0 FAIL**。脚本只写 RAM 的 LED(65) 和
+两种运行方式本机均为 **18 PASS / 0 FAIL**，位置轨迹修复后复测仍为 18 PASS。
+脚本只写 RAM 的 LED(65) 和
 Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模式、
 波特率、EEPROM 或出厂校准。
 
@@ -80,7 +82,7 @@ Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模
      与 DynamixelSDK 的 3 ms/ID 等待窗口预算一致。
    - 两台设备的广播 PING 应答顺序稳定，标准 SDK 可发现两台。
 
-## 双机位置同步运动（ID1 校准后）
+## 双机位置同步运动（ID1 校准后，修复前固件 43,376 B）
 
 ### 方向与安全预检
 
@@ -99,9 +101,8 @@ Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模
 - 测试期间两台 Bus Watchdog 临时设为 `50`（约 1 s），持续用 Sync Read
   喂狗；结束立即关 Torque 并写回原配置。两台校准记录未修改。
 
-> 说明：第一次预检的“Torque=0 下先写 Profile、再写 Goal、随后使能”路径
-> 可能与位置轨迹/多圈重基准的组合状态有关，尚未复现定位，也未改固件。
-> 双机运动使用上述清理顺序后稳定通过。
+> 说明：第一次预检的异常路径后续已按“残留轨迹”和“多圈重基准”两个代码
+> 边界处理，见下一节。下面的参数记录保留为当时的复现与规避过程。
 
 ### 实测结果
 
@@ -130,6 +131,39 @@ Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模
 - 结束后两台恢复 ID1 mode `3`、ID2 mode `0`、Torque `0`、Goal `826/0`、
   Profile 全为 `0`；可见位置约 `810/249`（自由轴、Torque 已关闭）。
 
+## Profile 轨迹 / 多圈重基准修复（2026-12-27）
+
+### 代码改动
+
+- `traj_shift(d_deg)`：在位置坐标重基准时同步平移轨迹规划器自己的
+  `s_pos` 和 `s_gl`，避免活动轨迹的目标仍留在旧多圈坐标。
+- `ctrl_pos_shift_ref()`：位置环 `s_pref`、数值微分基准 `s_pref_last` 和
+  轨迹器状态一起平移，并在临界区内完成。
+- `ctrl_pos_set_ref()`：直接设置位置参考前取消活动轨迹；因此
+  `Profile Velocity=0` 后写 Goal Position 会立即采用直接目标，不会继续
+  跑旧 Profile 的 `s_gl`。
+
+### 回归结果
+
+- 两台经 TTL OTA 升级到 `43,480 B` / CRC32 `0x8A9AFDBB`；OTA 后 ID/Baud/
+  Operating Mode/出厂校准记录保留。目标 ID1 与 ID2 分别升级，另一台保持
+  App 在线。
+- 双机协议脚本再次运行：**18 PASS / 0 FAIL**。
+- 修复后的双机位置同步复测通过：
+  - 起点 `2894/2565`，去程目标 `2994/2665`，去程终点 `2984/2653`，
+    开始检测差 `5.95 ms`、到位检测差 `3.97 ms`；
+  - 回程目标 `2894/2565`，回程终点 `2902/2576`，开始检测差 `0.00 ms`、
+    到位检测差 `10.62 ms`；
+  - Torque 保持阶段最大偏差 `9 counts`，均在默认死区量级内。
+- Profile 直接目标取消回归通过：ID1 在 Profile 惯性运动到 `2907` 时写
+  `Profile Velocity=0` + `Goal=2932`，位置在 `2933` 稳定并保持 0.6 s，
+  没有继续朝旧目标 `3092` 运行。
+- 跨过编码器 0/4096 边界且同时存在活动轨迹的极端组合，本次没有用实物手动
+  跨圈重新制造；相关两条代码路径已修复，常规 Profile/双机同步和直接目标
+  取消均已回归测试。
+- OTA 会清掉 RAM Goal；测试后已按 OTA 前的值恢复两台 Goal 为 `2895/2559`，
+  两台保持 Torque=0（安全起见未自动重新使能）。
+
 ## 多机单台 OTA
 
 沿用 `tests/ota_test_plan.md` 的“多机总线（单台升级）”场景，本机实测通过：
@@ -143,9 +177,9 @@ Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模
 
 ## 未覆盖 / 后续可补
 
-- 上述“Torque=0 下先写 Profile、再写 Goal、随后使能”的 ID1 漂移边界尚需
-  复现定位；当前测试顺序通过先清理模式、先直接保持、再在 Torque 开启时写
-  Profile 规避。
+- 跨编码器 0/4096 边界 + 活动 Profile 轨迹 + Torque 使能的极端组合尚未在
+  实物上手动跨圈复现；本次已针对两条坐标/轨迹路径修复，并用直接目标取消、
+  双机 Profile 同步和协议回归验证相关状态机。
 - 只在无机械负载、低速 Profile 下做了一组往返；不同负载、安装方向、
   Profile Velocity 和更多往返次数的同步误差统计未做。
 - Bus Watchdog 在多机下的重置范围（另一台 ID 的通信是否应喂狗）未测；

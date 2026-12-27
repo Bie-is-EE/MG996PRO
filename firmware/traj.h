@@ -51,6 +51,10 @@ uint8_t  traj_moving(void);
 /* 取消轨迹, 下次 traj_step 直接返回目标位置 */
 void     traj_cancel(void);
 
+/* 位置坐标重基准时, 把轨迹规划器自己的当前位置与目标一起平移。
+ * 只平移位置环参考会留下规划器目标在旧坐标/旧圈数里。 */
+void     traj_shift(float delta_deg);
+
 /* 规划信息(调试用) */
 float    traj_time_total(void);
 float    traj_time_acc(void);
