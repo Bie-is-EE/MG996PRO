@@ -1,7 +1,7 @@
 # 多机总线测试计划与实测结果
 
-适用范围：两台 MG996Pro 接在同一条 TTL 总线上。本文只覆盖协议级多机行为；
-双机闭环运动需要先确认两台设备的磁铁方向和电流零点校准。
+适用范围：两台 MG996Pro 接在同一条 TTL 总线上。本文记录协议级多机测试，
+以及 ID1 校准完成后的双机位置同步运动测试。
 
 ## 实测环境
 
@@ -10,10 +10,14 @@
 - 设备：ID1、ID2（ID 唯一）
 - 固件：Release `43,376 B`，CRC32 `0xCF97DC71`，Bootloader `0x0105`
 - PING/Model：Model Number `1200`，Firmware Version `2`
-- 初始/结束状态：
+- 协议测试时状态（当时 ID1 尚未校准）：
   - ID1：Operating Mode `3`，Torque `0`，校准无效，Backup Ready `0`，Present Position `826`
   - ID2：Operating Mode `0`，Torque `0`，校准有效且 `invert=1`，Backup Ready `0`，Present Position `289`
   - 两台 LED `0`、Indirect Address 1 原始值 `224`
+- 运动测试时校准：ID1 校准有效、`invert=0`（低电流方向测试确认方向正常）；
+  ID2 校准有效、`invert=1`
+- 运动测试结束状态：ID1 mode `3` / Torque `0` / Goal `826` / Position `810`；
+  ID2 mode `0` / Torque `0` / Goal `0` / Position `249`；两台 Backup Ready `0`
 
 ## 自动测试
 
@@ -76,6 +80,56 @@ Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模
      与 DynamixelSDK 的 3 ms/ID 等待窗口预算一致。
    - 两台设备的广播 PING 应答顺序稳定，标准 SDK 可发现两台。
 
+## 双机位置同步运动（ID1 校准后）
+
+### 方向与安全预检
+
+- ID1 在 Current Mode、Torque 关闭时，用 `+50 mA` 正向电流做低电流测试：
+  原始角度 `165/166` 从 `3286` 降到 `3236`（原始角度递减），符合“正常磁铁
+  方向”。因此 `invert=0` 是正确的，不需要重做方向校准。
+- 第一次位置保持预检中，在 Torque 关闭时先写 Profile Velocity/Acceleration
+  再写 Goal Position、随后直接使能，ID1 出现 16 counts 漂移并触发中止。
+  由于低电流测试已确认方向正确，这一现象不是方向标志错误；进行
+  `Current(0) -> Position(3)` 模式切换（取消残留轨迹并把多圈连续位置重基准）
+  后，同一台设备的位置保持和点动均正常。
+- 因此正式运动测试前，两台先统一执行 `0 -> 3` 模式清理；然后用
+  `Profile Velocity=0` 把 Goal 直接设到当前位置，使能 Torque，确认保持后
+  在 Torque 已经开启的状态下再写 `Profile Velocity=20`（约 4.58 rpm）、
+  `Profile Acceleration=20`。
+- 测试期间两台 Bus Watchdog 临时设为 `50`（约 1 s），持续用 Sync Read
+  喂狗；结束立即关 Torque 并写回原配置。两台校准记录未修改。
+
+> 说明：第一次预检的“Torque=0 下先写 Profile、再写 Goal、随后使能”路径
+> 可能与位置轨迹/多圈重基准的组合状态有关，尚未复现定位，也未改固件。
+> 双机运动使用上述清理顺序后稳定通过。
+
+### 实测结果
+
+测试配置：Profile Velocity=`20`、Profile Acceleration=`20`、位移 `+100 counts`
+（约 8.8°），Goal 更新用一次 Broadcast Sync Write，位置用 Broadcast Sync Read
+回读；同步采样周期约 `2.06~2.09 ms`。
+
+| 项目 | ID1 | ID2 | 备注 |
+|---|---:|---:|---|
+| 起点 | 808 | 255 | 保持阶段稳定后 |
+| 去程目标 | 908 | 355 | 一次 Sync Write 写入 |
+| 去程终点 | 903 | 344 | 均在位置死区容差内 |
+| 去程开始检测差 |  |  | 35.09 ms |
+| 去程到位检测差 |  |  | 27.34 ms |
+| 回程目标 | 808 | 255 | 一次 Sync Write 写入 |
+| 回程终点 | 811 | 266 | 均在位置死区容差内 |
+| 回程开始检测差 |  |  | 0.00 ms |
+| 回程到位检测差 |  |  | 35.36 ms |
+
+- Torque 开启后的位置保持（直接目标与 Profile 开启后）最大偏差均为 `8 counts`
+  （约 0.7°，与默认位置死区半宽一致），没有持续漂移。
+- 去程/回程分别约 `0.37~0.38 s`；两台由同一帧 Sync Write 更新目标，均到达
+  目标死区范围内并返回。表中的“开始检测差/到位检测差”是 3 counts 运动
+  阈值与 12 counts 到位阈值下的采样检测值，受齿轮背隙、死区和采样周期
+  （约 2 ms）影响，不等同于通信指令发送时间差。
+- 结束后两台恢复 ID1 mode `3`、ID2 mode `0`、Torque `0`、Goal `826/0`、
+  Profile 全为 `0`；可见位置约 `810/249`（自由轴、Torque 已关闭）。
+
 ## 多机单台 OTA
 
 沿用 `tests/ota_test_plan.md` 的“多机总线（单台升级）”场景，本机实测通过：
@@ -89,8 +143,11 @@ Indirect Address 1(168) 并在结束时恢复；不写 Torque Enable，不改模
 
 ## 未覆盖 / 后续可补
 
-- 两台闭环同步运动：ID1 当前校准无效（磁铁方向未知），在确认/校准 ID1
-  前不启用位置、速度闭环扭矩。
+- 上述“Torque=0 下先写 Profile、再写 Goal、随后使能”的 ID1 漂移边界尚需
+  复现定位；当前测试顺序通过先清理模式、先直接保持、再在 Torque 开启时写
+  Profile 规避。
+- 只在无机械负载、低速 Profile 下做了一组往返；不同负载、安装方向、
+  Profile Velocity 和更多往返次数的同步误差统计未做。
 - Bus Watchdog 在多机下的重置范围（另一台 ID 的通信是否应喂狗）未测；
   现有实现只在本机被寻址或收到广播时重置。
 - Secondary ID 与其它设备主 ID 重叠、广播 OTA 触发(167)、广播 Factory Reset
