@@ -116,6 +116,7 @@ tbody tr.device-row.selected{background:linear-gradient(90deg,rgba(43,210,161,.1
 .status-line{min-height:20px;margin:10px 0;color:var(--muted);font-size:12px;white-space:pre-wrap}
 .status-line.error{color:#ffb1ba}
 .status-line.ok{color:var(--accent)}
+.status-line.warn{color:#ffd18a}
 .warn-box{margin-top:11px;border:1px solid #60502a;background:#271f0f;border-radius:9px;
   padding:10px 12px;color:#efd8a5;font-size:12px}
 .result{min-height:44px;margin:12px 0 0;padding:11px 12px;border:1px solid #1e2e49;border-radius:9px;
@@ -163,7 +164,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     <div>
       <div class="eyebrow">MG996PRO · TTL BUS TOOL</div>
       <h1>烧录上位机</h1>
-      <p class="subtitle">DXL Protocol 2.0 · 多舵机扫描 · 自定义寄存器 · 单台 TTL OTA</p>
+      <p class="subtitle">DXL Protocol 2.0 · 多舵机扫描 · 自定义寄存器 · 出厂校准 · 单台 TTL OTA</p>
     </div>
     <div class="top-meta">
       <span class="pill live">Release OTA</span>
@@ -264,6 +265,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     <nav class="tabs" aria-label="功能页签">
         <button class="tab-btn active" type="button" data-tab="ota">固件升级</button>
         <button class="tab-btn" type="button" data-tab="custom">自定义寄存器</button>
+        <button class="tab-btn" type="button" data-tab="cal">出厂校准</button>
         <button class="tab-btn" type="button" data-tab="raw">原始地址</button>
     </nav>
 
@@ -310,6 +312,48 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
           165–166 为只读原始角度；167 为 OTA 触发，请在“固件升级”页操作。
         </p>
       </div>
+
+    <div id="tab-cal" class="tab-panel">
+      <div class="tab-head">
+        <div>
+          <h2 class="tab-title">出厂校准</h2>
+          <p class="tab-desc">读取/保存磁铁方向反转和电流零点；使用 DXL 扩展指令 0x60，不占用控制表寄存器。</p>
+        </div>
+        <button id="readCalBtn" class="btn primary" type="button" disabled>读取校准状态</button>
+      </div>
+      <div id="calStatus" class="status-line">请先选择设备。</div>
+      <div class="info-grid" style="margin-bottom:12px">
+        <div class="info-item"><span>校准记录</span><b id="calValid">—</b></div>
+        <div class="info-item"><span>编码器方向</span><b id="calDir">—</b></div>
+        <div class="info-item"><span>电流零点</span><b id="calZero">—</b></div>
+        <div class="info-item"><span>零电流整流底噪</span><b id="calMag">—</b></div>
+        <div class="info-item"><span>Torque Enable(64)</span><b id="calTorque">—</b></div>
+        <div class="info-item"><span>Backup Ready(147)</span><b id="calBackup">—</b></div>
+      </div>
+      <div class="warn-box">
+        校准前必须保证电机静止且外部不会对轴施力。工具会先关闭 Torque，采集电流零点，
+        保存后自动重启；不会主动转动电机，也不会自动判断磁铁方向。磁铁翻面时勾选
+        “编码器方向反转”。校准记录独立于用户 EEPROM 备份，不会改变 Backup Ready。
+      </div>
+      <label class="check-line" for="calInvert">
+        <input id="calInvert" type="checkbox" disabled>
+        编码器方向反转（磁铁翻面）
+      </label>
+      <label class="check-line" for="calReady">
+        <input id="calReady" type="checkbox" disabled>
+        已确认电机静止、没有外部负载；校准/清除会关闭 Torque 并自动重启设备
+      </label>
+      <div class="tool-row">
+        <div class="field" style="min-width:auto">
+          <span class="field-label">&nbsp;</span>
+          <button id="calRunBtn" class="btn primary" type="button" disabled>采集电流零点并保存</button>
+        </div>
+        <div class="field" style="min-width:auto">
+          <span class="field-label">&nbsp;</span>
+          <button id="calClearBtn" class="btn danger" type="button" disabled>清除校准</button>
+        </div>
+      </div>
+    </div>
 
     <div id="tab-raw" class="tab-panel">
       <div class="tab-head">
@@ -410,7 +454,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   "use strict";
 
   const $ = id => document.getElementById(id);
-  const FLASH_UI_API_VERSION = 6;
+  const FLASH_UI_API_VERSION = 7;
 // 必须与 flash_server.py 的 API_VERSION 同步
   const BAUD_LIST = [
     [4000000, "4 Mbps"], [1000000, "1 Mbps"], [2000000, "2 Mbps"],
@@ -446,6 +490,9 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     otaTimer: null,
     keepSelection: null,
       customData: null,
+      calStatus: null,
+      calLoaded: false,
+      calBusy: false,
       imageBytes: null,
       imageName: "",
       imageSize: 0,
@@ -640,6 +687,62 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     }
   }
 
+  function fmtQ4(value){
+    const n = Number(value);
+    if (!Number.isFinite(n)) return "—";
+    return (n / 16).toFixed(3) + " ADC (Q4=0x" +
+      n.toString(16).toUpperCase().padStart(4, "0") + ")";
+  }
+
+  function clearCalCards(){
+    ["calValid", "calDir", "calZero", "calMag", "calTorque", "calBackup"]
+      .forEach(function(id){ $(id).textContent = "—"; });
+  }
+
+  function setCalStatus(text, kind){
+    const el = $("calStatus");
+    el.textContent = text;
+    el.className = "status-line" + (kind ? " " + kind : "");
+  }
+
+  function renderCalStatus(st, message, kind){
+    if (!st) {
+      clearCalCards();
+      if (message !== undefined) setCalStatus(message, kind);
+      return;
+    }
+    $("calValid").textContent = st.valid ? "有效" : "无效/未校准";
+    $("calDir").textContent = st.invert ? "反转（磁铁翻面）" : "正常";
+    $("calZero").textContent = fmtQ4(st.zero_q4);
+    $("calMag").textContent = fmtQ4(st.mag_q4);
+    $("calTorque").textContent =
+      (st.torque_enable === null || st.torque_enable === undefined)
+        ? "—" : String(st.torque_enable);
+    $("calBackup").textContent =
+      (st.backup_ready === null || st.backup_ready === undefined)
+        ? "—" : String(st.backup_ready);
+    if (message !== undefined) {
+      if (st.alert && kind !== "error") kind = "warn";
+      if (st.alert) message += "（设备状态包带 Alert 位）";
+      setCalStatus(message, kind);
+    }
+  }
+
+  function resetCalibrationUI(){
+    S.calStatus = null;
+    S.calLoaded = false;
+    $("calInvert").checked = false;
+    $("calReady").checked = false;
+    clearCalCards();
+    if (S.selected) {
+      setCalStatus("设备 " + S.selected.id + " @ " + fmtBaud(S.selected.baud) +
+        "，请点击“读取校准状态”。", "");
+    } else {
+      setCalStatus("请先扫描并选择设备。", "");
+    }
+    updateBusy();
+  }
+
   function renderDevices(){
     const body = $("deviceBody");
     body.replaceChildren();
@@ -717,11 +820,12 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     renderInfo();
     syncOtaTarget();
     renderCustom("设备 " + d.id + " @ " + fmtBaud(d.baud) + "，点击“读取”。", false);
+    resetCalibrationUI();
     updateBusy();
   }
 
     function updateBusy(){
-      const busy = S.scanning || S.otaRunning || S.backendMismatch;
+      const busy = S.scanning || S.otaRunning || S.calBusy || S.backendMismatch;
     const hasDev = !!S.selected;
     $("scanBtn").disabled = busy;
     $("cancelScanBtn").disabled = !S.scanning;
@@ -736,6 +840,13 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("writeCustomBtn").disabled = busy || !hasDev;
     $("rawReadBtn").disabled = busy || !hasDev;
     $("rawWriteBtn").disabled = busy || !hasDev;
+    $("readCalBtn").disabled = busy || !hasDev;
+    const calAvailable = !busy && hasDev && S.calLoaded;
+    $("calInvert").disabled = !calAvailable;
+    $("calReady").disabled = !calAvailable;
+    $("calRunBtn").disabled = !calAvailable || !$("calReady").checked;
+    $("calClearBtn").disabled = !calAvailable || !$("calReady").checked ||
+      !(S.calStatus && S.calStatus.valid);
       $("otaStartBtn").disabled = busy;
       $("otaId").disabled = S.otaRunning;
       $("otaBaud").disabled = S.otaRunning;
@@ -789,6 +900,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       } else {
         renderCustom("请先扫描并选择设备。", false);
       }
+      resetCalibrationUI();
     }
     updateBusy();
   }
@@ -813,7 +925,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   }
 
   async function startScan(){
-    if (S.scanning || S.otaRunning) return;
+    if (S.scanning || S.otaRunning || S.calBusy) return;
     let params;
     try {
       const port = $("portSel").value;
@@ -832,10 +944,16 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       S.devices = [];
       S.selected = null;
       S.customData = null;
+      S.calStatus = null;
+      S.calLoaded = false;
       S.scanTimer = null;
       renderDevices();
       renderInfo();
       renderCustom("扫描中 ...", false);
+      $("calInvert").checked = false;
+      $("calReady").checked = false;
+      clearCalCards();
+      setCalStatus("扫描中 ...", "");
       $("scanStatus").textContent = "准备扫描 ...";
       $("scanFill").style.width = "0%";
       $("scanPct").textContent = "";
@@ -966,6 +1084,104 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     }
   }
 
+  async function readCalibration(){
+    if (!S.selected || S.scanning || S.otaRunning || S.calBusy) return;
+    const d = S.selected;
+    S.calBusy = true;
+    S.calLoaded = false;
+    S.calStatus = null;
+    $("calReady").checked = false;
+    clearCalCards();
+    setCalStatus("正在读取设备 " + d.id + " @ " + fmtBaud(d.baud) + " 的校准状态 ...", "");
+    updateBusy();
+    try {
+      const res = await postJSON("/api/calibration/read", {
+        port: $("portSel").value, id: d.id, baud: d.baud
+      });
+      S.calStatus = res.status;
+      S.calLoaded = true;
+      $("calInvert").checked = !!res.status.invert;
+      renderCalStatus(res.status,
+        res.status.valid ? "校准状态已读取：记录有效。" : "校准状态已读取：设备尚未校准。",
+        res.status.valid ? "ok" : "warn");
+    } catch(e) {
+      S.calStatus = null;
+      S.calLoaded = false;
+      $("calInvert").checked = false;
+      renderCalStatus(null, "读取校准状态失败：" + e.message, "error");
+      notify(e.message, "error");
+    } finally {
+      S.calBusy = false;
+      updateBusy();
+    }
+  }
+
+  async function runCalibration(){
+    if (!S.selected || !S.calLoaded || S.calBusy || !$("calReady").checked) return;
+    const d = S.selected;
+    const invert = $("calInvert").checked;
+    S.calBusy = true;
+    setCalStatus("正在采集电流零点、保存校准并等待设备重启 ...", "");
+    updateBusy();
+    try {
+      const res = await postJSON("/api/calibration/calibrate", {
+        port: $("portSel").value, id: d.id, baud: d.baud, invert: invert
+      });
+      S.calStatus = res.status;
+      S.calLoaded = true;
+      $("calInvert").checked = !!res.status.invert;
+      $("calReady").checked = false;
+      renderCalStatus(res.status,
+        "校准完成；设备已重启并应用新校准记录。", "ok");
+      notify("出厂校准完成，设备已重启", "ok");
+    } catch(e) {
+      S.calStatus = null;
+      S.calLoaded = false;
+      $("calInvert").checked = false;
+      $("calReady").checked = false;
+      renderCalStatus(null, "校准失败：" + e.message, "error");
+      notify(e.message, "error");
+    } finally {
+      S.calBusy = false;
+      updateBusy();
+    }
+  }
+
+  async function clearCalibration(){
+    if (!S.selected || !S.calLoaded || S.calBusy || !$("calReady").checked) return;
+    if (!window.confirm(
+      "清除出厂校准会把编码器方向恢复为“正常”，磁铁翻面的设备位置环方向将再次错误。\n" +
+      "设备会关闭 Torque 并自动重启。\n\n确认清除校准记录？")) {
+      return;
+    }
+    const d = S.selected;
+    S.calBusy = true;
+    setCalStatus("正在清除校准并等待设备重启 ...", "");
+    updateBusy();
+    try {
+      const res = await postJSON("/api/calibration/clear", {
+        port: $("portSel").value, id: d.id, baud: d.baud
+      });
+      S.calStatus = res.status;
+      S.calLoaded = true;
+      $("calInvert").checked = false;
+      $("calReady").checked = false;
+      renderCalStatus(res.status,
+        "校准记录已清除；设备已重启。", "ok");
+      notify("出厂校准已清除", "ok");
+    } catch(e) {
+      S.calStatus = null;
+      S.calLoaded = false;
+      $("calInvert").checked = false;
+      $("calReady").checked = false;
+      renderCalStatus(null, "清除校准失败：" + e.message, "error");
+      notify(e.message, "error");
+    } finally {
+      S.calBusy = false;
+      updateBusy();
+    }
+  }
+
   function bytesToBase64(bytes){
     let binary = "";
     const chunk = 0x8000;
@@ -1021,6 +1237,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
       renderDevices();
     renderInfo();
     syncOtaTarget();
+    resetCalibrationUI();
     updateBusy();
   }
 
@@ -1046,7 +1263,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   }
 
   async function startOta(){
-    if (S.scanning || S.otaRunning) return;
+    if (S.scanning || S.otaRunning || S.calBusy) return;
       if (!S.imageBytes) { notify("请先选择 Release .bin", "error"); return; }
     let id, baud;
     try {
@@ -1178,6 +1395,11 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
     $("readCustomBtn").addEventListener("click", readCustom);
     $("customParam").addEventListener("change", syncCustomWriteSelection);
     $("writeCustomBtn").addEventListener("click", writeCustomParam);
+    $("readCalBtn").addEventListener("click", readCalibration);
+    $("calRunBtn").addEventListener("click", runCalibration);
+    $("calClearBtn").addEventListener("click", clearCalibration);
+    $("calReady").addEventListener("change", updateBusy);
+    $("calInvert").addEventListener("change", updateBusy);
       $("rawReadBtn").addEventListener("click", rawRead);
       $("rawWriteBtn").addEventListener("click", rawWrite);
       $("otaStartBtn").addEventListener("click", startOta);
@@ -1217,6 +1439,7 @@ code{font-family:var(--mono);background:#0b172b;border:1px solid #1d2c46;border-
   renderDevices();
   renderInfo();
   renderCustom("请先扫描并选择设备。", false);
+  resetCalibrationUI();
   updateBusy();
   checkBackend();
   refreshPorts().then(loadInitialState);

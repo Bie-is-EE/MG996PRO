@@ -48,7 +48,14 @@ SYNC = b"\xFF\xFF\xFD\x00"
 INST_PING = 0x01
 INST_READ = 0x02
 INST_WRITE = 0x03
+INST_MG_FACTORY_CAL = 0x60
 STATUS_INST = 0x55
+
+MGCAL_GET = 0x01
+MGCAL_RUN = 0x02
+MGCAL_CLEAR = 0x03
+MGCAL_FLAG_INVERT = 0x01
+MGCAL_TIMEOUT = 2.0
 
 
 class DxlError(RuntimeError):
@@ -348,6 +355,183 @@ def read_register(path, dxl_id, baud, addr, size, retries=3):
     except Exception as e:
         raise DxlError("打开串口失败：%s" % e)
     raise DxlError(str(last) if last else "读取寄存器失败")
+
+
+def _mgcal_error_text(code, action, reading=False):
+    if code == 1:
+        if action == "CLEAR":
+            return "清除校准失败：Flash 写入失败或设备正忙"
+        return ("电流零点校准失败：电流采样无效、电机未静止/存在外部电流、"
+                "配置正在保存或 Flash 写入失败")
+    if code == 4:
+        return "出厂校准指令参数范围错误（DATA_RANGE）"
+    if code == 5:
+        return "出厂校准指令数据长度错误（DATA_LENGTH）"
+    if code == 7:
+        if reading:
+            return ("读取校准状态失败：设备可能不支持出厂校准扩展指令 0x60，"
+                    "或拒绝访问（ACCESS）")
+        return ("校准指令被拒绝（ACCESS）：请确认 Torque 已关闭、使用主 ID、"
+                "配置落盘已完成且固件支持 0x60")
+    return "出厂校准指令返回错误 0x%02X" % code
+
+
+def _mgcal_send(ser, dxl_id, param, timeout):
+    pkt = _xfer(ser, dxl_frame(dxl_id, INST_MG_FACTORY_CAL, param),
+                dxl_id, timeout)
+    if pkt is None:
+        raise DxlTimeout("DXL 0x60 指令超时")
+    return pkt[8], bytes(pkt[9:-2])
+
+
+def _cal_read_loose(ser, dxl_id, addr, n, timeout=DXL_TIMEOUT):
+    pkt = _xfer(ser, dxl_frame(dxl_id, INST_READ,
+                              bytes([addr & 0xFF, (addr >> 8) & 0xFF,
+                                     n & 0xFF, (n >> 8) & 0xFF])),
+                dxl_id, timeout)
+    if pkt is None:
+        raise DxlTimeout("DXL READ 超时")
+    data = bytes(pkt[9:-2])
+    if len(data) != n:
+        raise DxlError("DXL READ 数据长度异常（期望 %d，收到 %d）" %
+                       (n, len(data)))
+    return pkt[8] & 0x7F, data, bool(pkt[8] & 0x80)
+
+
+def _cal_write_torque_off(ser, dxl_id, timeout=DXL_TIMEOUT):
+    pkt = _xfer(ser, dxl_frame(dxl_id, INST_WRITE, bytes([64, 0, 0])),
+                dxl_id, timeout)
+    if pkt is None:
+        raise DxlTimeout("关闭 Torque 超时")
+    return pkt[8] & 0x7F, bool(pkt[8] & 0x80)
+
+
+def _cal_read_optional_byte(ser, dxl_id, addr):
+    try:
+        code, data, alert = _cal_read_loose(ser, dxl_id, addr, 1)
+        if code != 0:
+            return None, False
+        return int(data[0]), alert
+    except Exception:
+        return None, False
+
+
+def _parse_cal_status(data):
+    if len(data) != 6:
+        raise DxlError("校准状态长度异常（期望 6，收到 %d）" % len(data))
+    zero_q4 = data[2] | (data[3] << 8)
+    mag_q4 = data[4] | (data[5] << 8)
+    return {
+        "valid": bool(data[0] & 0x01),
+        "invert": bool(data[0] & 0x02),
+        "zero_q4": zero_q4,
+        "mag_q4": mag_q4,
+        "zero_adc": round(zero_q4 / 16.0, 3),
+        "mag_adc": round(mag_q4 / 16.0, 3),
+    }
+
+
+def read_calibration(path, dxl_id, baud, retries=3):
+    """读取出厂校准状态，以及 Torque Enable(64) / Backup Ready(147)。"""
+    last = None
+    try:
+        with open_serial(path, baud) as ser:
+            for _ in range(max(1, retries)):
+                try:
+                    err, data = _mgcal_send(ser, dxl_id, bytes([MGCAL_GET]), 0.5)
+                    code = err & 0x7F
+                    if code:
+                        raise DxlError(_mgcal_error_text(
+                            code, "READ", reading=True))
+                    st = _parse_cal_status(data)
+                    st["alert"] = bool(err & 0x80)
+                    torque, tq_alert = _cal_read_optional_byte(ser, dxl_id, 64)
+                    backup, bk_alert = _cal_read_optional_byte(ser, dxl_id, 147)
+                    st["torque_enable"] = torque
+                    st["backup_ready"] = backup
+                    st["alert"] = st["alert"] or tq_alert or bk_alert
+                    return st
+                except Exception as e:
+                    last = e
+                    ser.reset_input_buffer()
+                    time.sleep(0.03)
+    except DxlError:
+        raise
+    except Exception as e:
+        raise DxlError("打开串口失败：%s" % e)
+    raise DxlError(str(last) if last else "读取校准状态失败")
+
+
+def _force_torque_off(ser, dxl_id, settle=0.3):
+    code, data, _alert = _cal_read_loose(ser, dxl_id, 64, 1)
+    if code != 0:
+        raise DxlError("读取 Torque Enable(64) 失败：DXL 错误 0x%02X" % code)
+    if data[0] != 0:
+        code, _alert = _cal_write_torque_off(ser, dxl_id)
+        if code != 0:
+            raise DxlError("关闭 Torque 失败：DXL 错误 0x%02X" % code)
+        code, data, _alert = _cal_read_loose(ser, dxl_id, 64, 1)
+        if code != 0 or data[0] != 0:
+            raise DxlError("无法确认 Torque Enable(64) 已关闭")
+    time.sleep(settle)
+
+
+def _wait_calibration_online(path, dxl_id, baud, timeout=8.0):
+    time.sleep(1.2)
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            return read_calibration(path, dxl_id, baud, retries=1)
+        except Exception as e:
+            last = e
+            time.sleep(0.25)
+    raise DxlError("校准指令已执行，但设备重启后未重新上线：%s" %
+                   (last or "超时"))
+
+
+def calibrate(path, dxl_id, baud, invert=False, reboot_timeout=8.0):
+    """关闭 Torque，采集电流零点并保存；包含自动重启后的状态复核。"""
+    try:
+        with open_serial(path, baud) as ser:
+            _force_torque_off(ser, dxl_id)
+            flags = MGCAL_FLAG_INVERT if invert else 0
+            err, data = _mgcal_send(
+                ser, dxl_id, bytes([MGCAL_RUN, flags]), MGCAL_TIMEOUT)
+            code = err & 0x7F
+            if code:
+                raise DxlError(_mgcal_error_text(code, "CALIBRATE"))
+            response = _parse_cal_status(data)
+            if not response["valid"] or bool(response["invert"]) != bool(invert):
+                raise DxlError("校准指令应答中的方向/有效标志异常")
+    except DxlError:
+        raise
+    except Exception as e:
+        raise DxlError("电流零点校准失败：%s" % e)
+    st = _wait_calibration_online(path, dxl_id, baud, reboot_timeout)
+    if (not st["valid"]) or bool(st["invert"]) != bool(invert):
+        raise DxlError("校准已执行，但重启后复核记录不一致")
+    return st
+
+
+def clear_calibration(path, dxl_id, baud, reboot_timeout=8.0):
+    """清除出厂校准记录；包含关闭 Torque 和自动重启后的状态复核。"""
+    try:
+        with open_serial(path, baud) as ser:
+            _force_torque_off(ser, dxl_id)
+            err, _data = _mgcal_send(
+                ser, dxl_id, bytes([MGCAL_CLEAR]), MGCAL_TIMEOUT)
+            code = err & 0x7F
+            if code:
+                raise DxlError(_mgcal_error_text(code, "CLEAR"))
+    except DxlError:
+        raise
+    except Exception as e:
+        raise DxlError("清除校准失败：%s" % e)
+    st = _wait_calibration_online(path, dxl_id, baud, reboot_timeout)
+    if st["valid"]:
+        raise DxlError("清除已执行，但重启后记录仍有效")
+    return st
 
 
 def _bootloader_alive(ser):

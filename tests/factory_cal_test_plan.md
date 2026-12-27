@@ -4,6 +4,9 @@
 后的生效行为。协议与存储布局见
 [`docs/FACTORY_CALIBRATION.md`](../docs/FACTORY_CALIBRATION.md)。
 
+产线操作入口是烧录上位机的第 3 个页签“出厂校准”；本页的回归脚本直接调用
+同一套 `flash_ui/flash_core.py` 后端逻辑。
+
 测试脚本：[`factory_cal_test.py`](factory_cal_test.py)
 
 ## 环境与命令
@@ -26,7 +29,7 @@ MG996PRO_PORT=/dev/ttyACM0 python3 tests/factory_cal_test.py \
 
 ## 自动检查
 
-2026-12-27 本机实测：**21 PASS / 0 FAIL / 0 SKIP**。
+2026-12-27 本机实测：**19 PASS / 0 FAIL / 0 SKIP**。
 
 脚本覆盖：
 
@@ -37,16 +40,31 @@ MG996PRO_PORT=/dev/ttyACM0 python3 tests/factory_cal_test.py \
 - CAL 非法 flags 返回 `DATA_RANGE(4)`；
 - 测试前关闭 Torque；
 - Torque=1 时 CAL 返回 `ACCESS(7)`，且不改变已有记录；
-- CLEAR 成功、自动重启后记录无效/方向正常/电流零点恢复默认；
+- CLEAR 重启后记录无效、方向正常、电流零点恢复默认；
 - CLEAR 不改变 Backup Ready；
-- CAL 成功并返回 6 字节，零点/底噪通过固件接受范围；
 - CAL 自动重启后记录有效，方向标志与请求一致；
+- CAL 后的零点/底噪通过固件接受范围；
 - CAL 不改变 Backup Ready；
 - 原始编码器角度与 Present Position 的方向映射吻合；
 - Torque=0 时 Present Current 接近 0（本次为 0 mA）；
 - `FACTORY_RESET(0x02)` 指令成功；
 - Factory Reset 后校准记录保持、Backup Ready 不变；
 - Factory Reset 后恢复测试前 Operating Mode。
+
+## 烧录上位机页面检查（本轮）
+
+1. 页面页签顺序为：**固件升级 → 自定义寄存器 → 出厂校准 → 原始地址**；
+   “出厂校准”是第 3 页。
+2. `flash_ui` API 版本已升到 7；页面与后台版本握手一致。
+3. 本机通过 HTTP 实测：
+   - `POST /api/calibration/read` 返回 valid/invert/零点/底噪/Torque/Backup；
+   - `POST /api/calibration/calibrate` 完成采集、保存、自动重启并返回新状态；
+   - `POST /api/calibration/clear` 清除并自动重启；随后再次校准可恢复。
+4. 页面 HTML 没有重复 ID，`tab-cal` 面板在第三个页签；内嵌 JavaScript 通过
+   `node --check` 语法检查。
+5. 前端交互已用 jsdom（mock 后端响应）验证：第三个页签、扫描后选择设备、
+   读取状态卡片与方向复选框、静止确认门控、校准/清除请求体和按钮状态均通过；
+   CSS 视觉样式仍建议在浏览器中人工确认。
 
 本次运行的关键结果：
 

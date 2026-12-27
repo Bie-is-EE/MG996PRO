@@ -22,7 +22,7 @@ import flash_core as core  # noqa: E402
 
 PAGE_PATH = Path(__file__).resolve().with_name("page.html")
 MAX_BODY = 8 * 1024 * 1024
-API_VERSION = 6
+API_VERSION = 7
 # 页面与后台的 API 版本必须同步修改
 STATE_LOCK = threading.Lock()
 TASK_LOCK = threading.Lock()
@@ -190,7 +190,7 @@ def start_scan(body):
     if id_start < 0 or id_end > 252 or id_start > id_end:
         raise ValueError("ID 范围必须在 0..252 之间")
     if not TASK_LOCK.acquire(False):
-        raise BusyError("总线忙：请等待扫描或 OTA 完成")
+        raise BusyError("总线忙：请等待扫描、OTA 或校准完成")
     SCAN_CANCEL.clear()
     with STATE_LOCK:
         SCAN.update(_new_scan())
@@ -231,7 +231,7 @@ def start_ota(body):
                          (len(image), core.ota_lib.OTA_APP_MAX_SIZE))
     core.ota_lib.validate_app_image(image)
     if not TASK_LOCK.acquire(False):
-        raise BusyError("总线忙：请等待扫描或 OTA 完成")
+        raise BusyError("总线忙：请等待扫描、OTA 或校准完成")
     with STATE_LOCK:
         OTA.update(_new_ota())
         OTA.update({
@@ -266,7 +266,7 @@ def start_ota(body):
 
 def _with_bus(fn):
     if not TASK_LOCK.acquire(timeout=0.3):
-        raise BusyError("总线忙：请等待扫描或 OTA 完成")
+        raise BusyError("总线忙：请等待扫描、OTA 或校准完成")
     try:
         return fn()
     finally:
@@ -373,6 +373,27 @@ class Handler(BaseHTTPRequestHandler):
                 dxl_id, baud = _parse_id_baud(body)
                 data = _with_bus(lambda: core.read_custom(port, dxl_id, baud))
                 return {"ok": True, "data": list(data)}
+            if path == "/api/calibration/read":
+                port = _require_port(body)
+                dxl_id, baud = _parse_id_baud(body)
+                st = _with_bus(lambda: core.read_calibration(
+                    port, dxl_id, baud))
+                return {"ok": True, "status": st}
+            if path == "/api/calibration/calibrate":
+                port = _require_port(body)
+                dxl_id, baud = _parse_id_baud(body)
+                invert = body.get("invert")
+                if not isinstance(invert, bool):
+                    raise ValueError("invert 必须是布尔值")
+                st = _with_bus(lambda: core.calibrate(
+                    port, dxl_id, baud, invert=invert))
+                return {"ok": True, "status": st}
+            if path == "/api/calibration/clear":
+                port = _require_port(body)
+                dxl_id, baud = _parse_id_baud(body)
+                st = _with_bus(lambda: core.clear_calibration(
+                    port, dxl_id, baud))
+                return {"ok": True, "status": st}
             if path == "/api/raw/read":
                 port = _require_port(body)
                 dxl_id, baud = _parse_id_baud(body)

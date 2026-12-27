@@ -109,7 +109,7 @@ CLEAR               FF FF FD 00 01 04 00 60 03 AB B2
 2. 状态包以 6 字节校准数据应答；
 3. **自动重启**，由启动流程加载新校准。
 
-校准命令需要等待采样和 Flash 写入，主机超时应不小于 1 s；脚本使用 2 s。
+校准命令需要等待采样和 Flash 写入，主机超时应不小于 1 s；烧录上位机使用 2 s。
 由于最终会重启，主机应以重启后的 `GET_STATUS` 复核。
 
 ### 清除：`CLEAR`
@@ -162,29 +162,37 @@ th14 = (16384u - th14) & 0x3FFFu;
 原始角度递减即方向正常，递增则磁铁翻面。自动判定会带来额外的整机运动，
 因此当前版本不在校准指令里自动执行。
 
-## 上位机工具
+## 烧录上位机页面
 
-仓库提供 [`scripts/factory_cal.py`](../scripts/factory_cal.py)：
+产线操作统一使用烧录上位机 `flash_ui` 的第 3 个页签“出厂校准”，不另设
+独立校准脚本。启动方式见
+[`flash_ui/README.md`](../flash_ui/README.md)：
 
 ```bash
-# 只读核对校准状态、电流零点和 Backup Ready
-python3 scripts/factory_cal.py --port /dev/ttyACM0 --id 1 --baud 4000000 status
-
-# 采电流零点、保存校准并重启；磁铁翻面的单元加 --invert
-python3 scripts/factory_cal.py --port /dev/ttyACM0 --id 1 --baud 4000000 \
-    calibrate --invert
-
-# 清除校准并重启
-python3 scripts/factory_cal.py --port /dev/ttyACM0 --id 1 --baud 4000000 clear
+bash flash_ui/start.sh 8082
+# 浏览器打开 http://127.0.0.1:8082，扫描并选择舵机
 ```
 
-工具会自动写 `Torque Enable(64)=0` 并回读确认，但**不能判断转轴是否被外力
-转动或机械卡住**；产线夹具必须保证校准期间电机静止。每次 CALIBRATE 成功后
-设备自动重启，工具会等待重新上线并再次读取状态。
+页面流程：
+
+1. 扫描并选择设备；
+2. 打开“出厂校准”页签，点击“读取校准状态”，核对有效位、方向、电流零点、
+   零电流整流底噪、Torque Enable(64) 和 Backup Ready(147)；
+3. 磁铁翻面时勾选“编码器方向反转”（读取有效记录时会按当前值初始化）；
+4. 勾选“已确认电机静止”，点击“采集电流零点并保存”；
+5. 工具自动把 `Torque Enable(64)` 写 0 并回读确认，采零点、保存、等待自动重启，
+   最后重新读取状态；
+6. 需要清除记录时点击“清除校准”，确认后设备自动重启。
+
+页面不会主动转动电机，也不能判断转轴是否被外力转动或机械卡住；产线夹具必须
+保证校准期间电机静止。后端同样通过 HTTP 接口
+`/api/calibration/read`、`/api/calibration/calibrate`、
+`/api/calibration/clear` 操作。
 
 ## 测试
 
-独立回归脚本 [`tests/factory_cal_test.py`](../tests/factory_cal_test.py)
-覆盖状态读取、错误参数、Torque 互锁、CLEAR、重新校准、方向映射、零电流显示
-和 Factory Reset 持久性。测试计划与实测结果见
+独立回归脚本 [`tests/factory_cal_test.py`](../tests/factory_cal_test.py) 与
+页面共用 `flash_ui/flash_core.py` 后端，覆盖状态读取、错误参数、Torque 互锁、
+CLEAR、重新校准、方向映射、零电流显示和 Factory Reset 持久性。测试计划与
+实测结果见
 [`tests/factory_cal_test_plan.md`](../tests/factory_cal_test_plan.md)。

@@ -11,7 +11,7 @@
 
 > 说明（2026-12-27）：上述 400 PASS 是出厂校准扩展指令（0x60）加入前的全量
 > 基线。该功能加入后已用独立的
-> [factory_cal_test.py](factory_cal_test.py) 做回归（**21 PASS / 0 FAIL /
+> [factory_cal_test.py](factory_cal_test.py) 做回归（**19 PASS / 0 FAIL /
 > 0 SKIP**），未在本轮重跑本页的全量控制表测试：本页 B2 会创建用户备份并把
 > `Backup Ready` 置 1，而本轮需要保持无用户备份状态以验证校准记录不依赖它。
 > 校准测试范围、结果及后续运行方式见

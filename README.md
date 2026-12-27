@@ -26,11 +26,12 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 - **Dynamixel Protocol 2.0 从站**（正式版）：按 XL330-M288 控制表实现常用寄存器（含 Profile 轨迹、Homing、限位、Sync/Bulk、Factory Reset 等），Model Number = 1200
 - **TTL 在线升级（正式版）**：8 KB 常驻 Bootloader + 单 App 槽；App 内通过 DXL 触发，Bootloader 用 1 Mbps 轻量裸协议和 WCH 快速页编程写入；烧入前检查 App 入口/向量表，每次正常复位留 500 ms 救援窗口；固件版本由编译常量定义
 - **MG996Pro调试**（`host_ui/`）：Python 标准库 HTTP 服务 + pyserial + 内嵌浏览器页面；支持 Linux / Windows，可打包成 Windows exe；支持实时曲线、参数整定、阶跃测试、带宽扫频、突发采集示波器、总线压测
-- **烧录/DXL 上位机**（`flash_ui/`）：多舵机扫描与固件版本显示、MG996Pro 自定义寄存器读取、原始地址读写、单台 TTL OTA
+- **烧录/DXL 上位机**（`flash_ui/`）：多舵机扫描与固件版本显示、MG996Pro 自定义寄存器读取、出厂校准、原始地址读写、单台 TTL OTA
 - **调试遥测**（调试版）：14 字节主帧约 4.6 kHz（遥测节拍 20 kHz），USB 串口 4 Mbps，可同时观察滤波后电流与原始采样
 - **保护**：默认电流限幅 2200 mA、温度保护 70 °C、过流/过温保护；力矩关闭时高阻滑行
-- **出厂校准**：DXL 扩展指令 `0x60` 保存磁铁方向反转和电流零点/零电流整流底噪；
-  记录独立于控制表 EEPROM，OTA 与 `FACTORY_RESET` 保留，不改变 `Backup Ready`
+- **出厂校准**：烧录上位机第 3 页通过 DXL 扩展指令 `0x60` 读取/采集/清除磁铁方向反转
+  和电流零点/零电流整流底噪；记录独立于控制表 EEPROM，OTA 与 `FACTORY_RESET` 保留，
+  不改变 `Backup Ready`
 - **开发脚本**：工具链/SDK/OpenOCD 安装、烧写、串口抓包、总线回环、控制表测试
 
 ---
@@ -42,7 +43,7 @@ MG996PRO 是一套基于 MG996R 改装而来的超低成本 Dynamixel 协议 TTL
 | [`firmware/`](firmware/) | 固件工程、`Makefile`、应用层与控制层源码 |
 | [`hardware/V1.0/`](hardware/V1.0/) | 当前版本硬件说明、原理图 PDF、结构件 STEP 与开源平台链接 |
 | [`host_ui/`](host_ui/) | MG996Pro调试及使用说明 |
-| [`flash_ui/`](flash_ui/) | 烧录/DXL 浏览器上位机：扫描、自定义寄存器、OTA |
+| [`flash_ui/`](flash_ui/) | 烧录/DXL 浏览器上位机：扫描、自定义寄存器、出厂校准、OTA |
 | [`scripts/`](scripts/) | 环境安装、烧写、调试、总线工具脚本 |
 | [`tools/`](tools/) | WCH-LinkE / CH343 的 udev 权限规则 |
 | [`docs/`](docs/) | 设计说明、MG996Pro 控制表、调试协议与中断优化记录 |
@@ -280,7 +281,6 @@ V1.0 之前的原理图不在当前公开仓库中。
 - [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
 - [tests/factory_cal_test_plan.md](tests/factory_cal_test_plan.md)：出厂校准测试计划与实测结果
 - [tests/factory_cal_test.py](tests/factory_cal_test.py)：出厂校准回归脚本（无需用户备份槽）
-- [scripts/factory_cal.py](scripts/factory_cal.py)：出厂校准上位机（读取/校准/清除）
 - [tests/limit_internal_test.py](tests/limit_internal_test.py)：Limit 内部控制量验证（需要 WCH-Link/OpenOCD）
 - [tests/ctrl_custom_internal_test.py](tests/ctrl_custom_internal_test.py)：自定义 RAM 参数下发验证（需要 WCH-Link/OpenOCD）
 - [tests/ota_test_plan.md](tests/ota_test_plan.md)：Bootloader/TTL OTA 测试计划
