@@ -158,6 +158,9 @@
 ### 第 9 步：多机同步（已完成）
 - SYNC_READ(0x82) / SYNC_WRITE(0x83)
 - **验证**：Wizard 多机同步写目标位置
+- 2026-12-27 两台 MG996Pro 实机补齐 Sync Read、Bulk Read/Write 和广播 PING；
+  修复列表序号错峰、Bulk Read 条目偏移和广播 PING 冲突，详见
+  [tests/multi_device_test_plan.md](../tests/multi_device_test_plan.md)。
 
 ### 第 10 步：少用指令与剩余寄存器（已完成）
 - REG_WRITE(0x04) / ACTION(0x05)

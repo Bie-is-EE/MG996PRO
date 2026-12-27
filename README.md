@@ -281,6 +281,8 @@ V1.0 之前的原理图不在当前公开仓库中。
 - [tests/ct_test.py](tests/ct_test.py)：自动测试脚本（需要连接实机，用 `MG996PRO_PORT` 指定串口）
 - [tests/factory_cal_test_plan.md](tests/factory_cal_test_plan.md)：出厂校准测试计划与实测结果
 - [tests/factory_cal_test.py](tests/factory_cal_test.py)：出厂校准回归脚本（无需用户备份槽）
+- [tests/multi_device_test_plan.md](tests/multi_device_test_plan.md)：双机总线测试计划与实测结果
+- [tests/multi_device_test.py](tests/multi_device_test.py)：双机 Sync/Bulk/广播回归脚本（只写 RAM 并恢复）
 - [tests/limit_internal_test.py](tests/limit_internal_test.py)：Limit 内部控制量验证（需要 WCH-Link/OpenOCD）
 - [tests/ctrl_custom_internal_test.py](tests/ctrl_custom_internal_test.py)：自定义 RAM 参数下发验证（需要 WCH-Link/OpenOCD）
 - [tests/ota_test_plan.md](tests/ota_test_plan.md)：Bootloader/TTL OTA 测试计划

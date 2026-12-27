@@ -79,6 +79,9 @@ MG996PRO_PORT=/dev/ttyUSB0 python3 tests/ct_test.py
 
 ## 4. 控制表逐项覆盖
 
+> M 组 `ct_test.py` 当前按单 ID 执行；双机 Sync/Bulk Read、Bulk Write、广播
+> PING 等组合覆盖见 [multi_device_test_plan.md](multi_device_test_plan.md)。
+
 > 只有固件 `dxl.c` 实际实现的标准控制表项列入；自定义寄存器 148~167 不属于 XL330
 > 控制表，由 X 组验证 RAM 参数/范围校验，U8 使用 165~166 的原始编码器角度验证方向。
 

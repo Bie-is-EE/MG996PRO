@@ -149,6 +149,10 @@ static uint8_t  s_txq[DXL_TXQ_N][DXL_TXQ_SLOT];
 static uint16_t s_txq_len[DXL_TXQ_N];
 static volatile uint8_t s_txq_head = 0u;   /* 最老待发槽 */
 static volatile uint8_t s_txq_cnt  = 0u;
+/* 额外的错峰发送最早时刻(g_tim2_ticks, 50us/tick).
+ * 不能把额外延时直接加到 s_txq_ts: 16 位 TIM4 微秒计数下，未来时刻会让
+ * (now - ts) 变成巨大的无符号差值，从而立刻发送而不是等待。 */
+static volatile uint32_t s_txq_due[DXL_TXQ_N];
 
 /* µs 级时基: 用 TIM4 (prof_init 里配成 1MHz 自由计数)。
  * 注意: 不能用 rdcycle —— CH32V203 (青稞 V4, RV32IMAC) 没有实现这个可选
@@ -877,8 +881,39 @@ static void dxl_send(uint8_t id, uint8_t err,
 
     s_txq_len[slot] = i;
     s_txq_ts[slot]  = dxl_now_us();
+    s_txq_due[slot] = g_tim2_ticks;
     s_txq_cnt++;
     s_tx_queued++;
+}
+
+/* 给最后入队的应答追加额外等待。用于 Sync Read / Bulk Read 的按序号错峰，
+ * 以及广播 PING 的按 ID 错峰。等待包含 Return Delay Time，并以 50us tick
+ * 上取整；只加一次，不改变普通单播应答的 RDT 精度。 */
+static void dxl_tx_delay_us(uint32_t extra_us)
+{
+    uint8_t  sl;
+    uint32_t total;
+    uint32_t ticks;
+
+    if((extra_us == 0u) || (s_txq_cnt == 0u)) { return; }
+    sl = (uint8_t)((s_txq_head + s_txq_cnt - 1u) % DXL_TXQ_N);
+    total = (uint32_t)s_rdt_us + extra_us;
+    ticks = (total + 49u) / 50u;
+    if(ticks == 0u) { ticks = 1u; }
+    s_txq_due[sl] = g_tim2_ticks + ticks;
+}
+
+static uint32_t dxl_sync_delay_us(uint16_t len, uint16_t idx)
+{
+    uint32_t slot_us = ((uint32_t)(11u + len) * 10u * 1000000u) /
+                       dxl_baud_now();
+    uint32_t spacing = slot_us * 3u / 2u;
+
+    /* 1.5 个包的错峰在 4Mbps 下只有几十微秒；DXL 指令在主循环里处理，
+     * 两台设备处理同一帧的起跑时间差可达数百微秒，实测会让相邻 ID 的
+     * 状态包重叠。至少留 1ms 间隔，确保顺序与 CRC 稳定。 */
+    if(spacing < 1000u) { spacing = 1000u; }
+    return (uint32_t)idx * spacing;
 }
 
 /* ---------------- 处理一帧 ---------------- */
@@ -1015,6 +1050,7 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                 for(q = 0; q < flen && q < DXL_TXQ_SLOT; q++) { s_txq[sl][q] = f[q]; }
                 s_txq_len[sl] = (uint16_t)((flen < DXL_TXQ_SLOT) ? flen : DXL_TXQ_SLOT);
                 s_txq_ts[sl]  = dxl_now_us();
+                s_txq_due[sl] = g_tim2_ticks;
                 s_txq_cnt++;
                 s_tx_queued++;
             }
@@ -1031,6 +1067,14 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
             {
                 uint8_t rid = (id == DXL_BROADCAST_ID) ? s_id : id;
                 dxl_send(rid, 0u, out, 3u);
+                if((id == DXL_BROADCAST_ID) && (s_id != 0u))
+                {
+                    /* 广播 PING 由所有设备应答。按 ID 分配 3ms + 一个 PING
+                     * 状态包时长的时隙，避免多机同时上总线；该预算与
+                     * DynamixelSDK broadcastPing 的 3ms/ID 等待窗口一致。 */
+                    uint32_t tx_us = (14u * 10u * 1000000u) / dxl_baud_now();
+                    dxl_tx_delay_us((uint32_t)s_id * (3000u + tx_us));
+                }
             }
             break;
         }
@@ -1187,13 +1231,12 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                     }
                     dxl_send(s_id, 0u, out, (uint8_t)len);
 
-                    /* 按索引错开: idx * 单包传输时长 * 1.5 余量 */
+                    /* 按列表索引错开: 第 idx 个 ID 在 Return Delay 后
+                     * 再等 idx * 单包传输时长 * 1.5；不能直接改 s_txq_ts，
+                     * 否则未来时间戳会让 RDT 判定立即通过。 */
                     if(idx > 0u)
                     {
-                        uint32_t slot_us = ((uint32_t)(11u + len) * 10u * 1000000u) / dxl_baud_now();
-                        uint32_t extra   = (uint32_t)idx * slot_us * 3u / 2u;
-                        uint8_t  sl = (uint8_t)((s_txq_head + s_txq_cnt - 1u) % DXL_TXQ_N);
-                        s_txq_ts[sl] = (uint16_t)(s_txq_ts[sl] + (uint16_t)extra);
+                        dxl_tx_delay_us(dxl_sync_delay_us(len, idx));
                     }
                 }
                 break;                             /* 只处理一次 */
@@ -1229,15 +1272,14 @@ static void dxl_handle(uint8_t *f, uint16_t flen)
                         dxl_send(s_id, 0u, out, (uint8_t)len);
                         if(idx > 0u)
                         {
-                            uint32_t slot_us = ((uint32_t)(11u + len) * 10u * 1000000u) / dxl_baud_now();
-                            uint32_t extra   = (uint32_t)idx * slot_us * 3u / 2u;
-                            uint8_t  sl = (uint8_t)((s_txq_head + s_txq_cnt - 1u) % DXL_TXQ_N);
-                            s_txq_ts[sl] = (uint16_t)(s_txq_ts[sl] + (uint16_t)extra);
+                            dxl_tx_delay_us(dxl_sync_delay_us(len, idx));
                         }
                     }
                     break;
                 }
-                p = (uint16_t)(p + 5u + len);
+                /* Bulk Read 每项只有 5 字节头，没有 data；这里误加 len
+                 * 会跳过后续 ID，导致多机 Bulk Read 只有第一台应答。 */
+                p = (uint16_t)(p + 5u);
                 idx++;
             }
             break;
@@ -2751,6 +2793,10 @@ void dxl_tx_poll(void)
     {
         uint8_t slot = s_txq_head;
         guard++;
+
+        /* 错峰/广播 PING 的额外等待必须先满足；使用 32 位 20kHz tick
+         * 的有符号差值, 可跨 2.5 天回绕, 不依赖 16 位 TIM4 微秒回绕。 */
+        if((int32_t)(g_tim2_ticks - s_txq_due[slot]) < 0) { break; }
 
         /* 非阻塞 Return Delay: 用寄存器 9 的值(值 x 2us), 到点才发 */
         if((uint16_t)(dxl_now_us() - s_txq_ts[slot]) < s_rdt_us) { break; }
